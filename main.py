@@ -61,7 +61,7 @@ YDL_SEARCH_OPTS = {
 }
 
 YDL_STREAM_OPTS = {
-    "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+    "format": "bestaudio/best",
     "quiet": True,
     "no_warnings": True,
     "noplaylist": True,
