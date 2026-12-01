@@ -342,15 +342,15 @@ def _pick_stream_url(info: dict | None) -> tuple[str | None, str]:
 
 
 def _extract_from_target(target: str) -> dict | None:
+    cookie_opts = {"cookiefile": COOKIE_FILE} if COOKIE_FILE and os.path.exists(COOKIE_FILE) else {}
     no_cookie_base = {k: v for k, v in BASE_YDL_OPTS.items() if k != "cookiefile"}
 
     attempts = [
+        {**BASE_YDL_OPTS, **cookie_opts},
+        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["web"]}}},
+        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
+        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["ios"]}}},
         {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
-        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
-        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["ios"]}}},
-        {**BASE_YDL_OPTS, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
-        {**BASE_YDL_OPTS, "extractor_args": {"youtube": {"player_client": ["ios"]}}},
-        {**no_cookie_base},
     ]
 
     last_err = None
