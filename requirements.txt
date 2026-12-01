@@ -1,6 +1,6 @@
 fastapi
 uvicorn
-yt-dlp
+yt-dlp[default,curl-cffi]>=2026.11.23
 syncedlyrics
 authlib
 itsdangerous
