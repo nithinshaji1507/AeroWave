@@ -12,7 +12,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, JSONResponse
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
 from dotenv import load_dotenv
@@ -32,7 +32,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 app = FastAPI()
 app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "dev-secret-key"))
 
-# --- THREAD POOL & REUSABLE YT-DLP OPTIONS ---
+# --- THREAD POOL & COOKIE FILE SETUP ---
 EXECUTOR = ThreadPoolExecutor(max_workers=6)
 
 
@@ -52,23 +52,27 @@ def _init_cookie_file() -> str | None:
 
 COOKIE_FILE = _init_cookie_file()
 
-YDL_SEARCH_OPTS = {
-    "quiet": True,
-    "no_warnings": True,
-    "extract_flat": "in_playlist",
-    "skip_download": True,
-    **({"cookiefile": COOKIE_FILE} if COOKIE_FILE else {}),
-}
-
-YDL_STREAM_OPTS = {
-    "format": "bestaudio/best",
+BASE_YDL_OPTS = {
     "quiet": True,
     "no_warnings": True,
     "noplaylist": True,
     "skip_download": True,
     "geo_bypass": True,
-    "socket_timeout": 10,
+    "socket_timeout": 12,
+    "retries": 2,
+    "http_headers": {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0.0.0 Safari/537.36"
+        ),
+    },
     **({"cookiefile": COOKIE_FILE} if COOKIE_FILE else {}),
+}
+
+YDL_SEARCH_OPTS = {
+    **BASE_YDL_OPTS,
+    "extract_flat": "in_playlist",
 }
 
 # --- IN-MEMORY + SQLITE PERSISTENT STREAM CACHE (TTL: 4 Hours) ---
@@ -160,7 +164,7 @@ init_db()
 def get_cached_stream(key: str):
     now = time.time()
     entry = STREAM_CACHE.get(key)
-    if entry and (now - entry[0]) < CACHE_TTL:
+    if entry and (now - entry[0]) < CACHE_TTL and entry[1].get("stream_url"):
         return entry[1]
 
     conn = get_sqlite_conn()
@@ -168,7 +172,7 @@ def get_cached_stream(key: str):
     c.execute("SELECT stream_url, title, created_at FROM stream_cache WHERE cache_key = ?", (key,))
     row = c.fetchone()
     conn.close()
-    if row and (now - row[2]) < CACHE_TTL:
+    if row and row[0] and (now - row[2]) < CACHE_TTL:
         data = {"stream_url": row[0], "title": row[1]}
         STREAM_CACHE[key] = (row[2], data)
         return data
@@ -176,6 +180,8 @@ def get_cached_stream(key: str):
 
 
 def set_cached_stream(key: str, data: dict):
+    if not data.get("stream_url"):
+        return
     now = time.time()
     STREAM_CACHE[key] = (now, data)
     conn = get_sqlite_conn()
@@ -314,7 +320,59 @@ NON_SONG_PATTERN = re.compile(
 )
 
 
+def _pick_stream_url(info: dict | None) -> tuple[str | None, str]:
+    if not info:
+        return None, "Unknown Title"
+    title = info.get("title") or "Unknown Title"
+    if info.get("url"):
+        return info["url"], title
+    formats = info.get("formats") or []
+    for f in reversed(formats):
+        url = f.get("url")
+        if url and f.get("acodec") not in (None, "none") and f.get("vcodec") == "none":
+            return url, title
+    for f in reversed(formats):
+        url = f.get("url")
+        if url and f.get("acodec") != "none":
+            return url, title
+    for f in reversed(formats):
+        if f.get("url"):
+            return f["url"], title
+    return None, title
+
+
+def _extract_from_target(target: str) -> dict | None:
+    option_sets = [
+        {**BASE_YDL_OPTS},
+        {**BASE_YDL_OPTS, "format": "best"},
+        {k: v for k, v in BASE_YDL_OPTS.items() if k != "cookiefile"},
+        {**{k: v for k, v in BASE_YDL_OPTS.items() if k != "cookiefile"}, "format": "best"},
+    ]
+    last_err = None
+    for opts in option_sets:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target, download=False)
+                if info and "entries" in info:
+                    entries = [e for e in (info.get("entries") or []) if e]
+                    if not entries:
+                        continue
+                    info = entries[0]
+                stream_url, title = _pick_stream_url(info)
+                if stream_url:
+                    return {"stream_url": stream_url, "title": title}
+        except Exception as e:
+            last_err = e
+            continue
+    if last_err:
+        raise last_err
+    return None
+
+
 def _extract_stream_sync(track_id: str, q: str) -> dict:
+    if not track_id or track_id == "undefined":
+        raise ValueError("Invalid track ID.")
+
     cache_key = f"{track_id}:{q.lower().strip()}"
     cached = get_cached_stream(cache_key)
     if cached:
@@ -329,31 +387,29 @@ def _extract_stream_sync(track_id: str, q: str) -> dict:
         except Exception:
             pass
 
-    with yt_dlp.YoutubeDL(YDL_STREAM_OPTS) as ydl:
-        if resolved_id.startswith("sp_") and q:
-            info = ydl.extract_info(f"ytsearch1:{q} Topic", download=False)
-            entries = info.get("entries") or []
-            if not entries:
-                raise ValueError("No matching audio stream found.")
-            entry = entries[0]
-            result = {"stream_url": entry.get("url"), "title": entry.get("title")}
-        else:
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={resolved_id}", download=False)
-            result = {"stream_url": info.get("url"), "title": info.get("title")}
+    if resolved_id.startswith("sp_") and q:
+        result = _extract_from_target(f"ytsearch1:{q} Topic") or _extract_from_target(f"ytsearch1:{q}")
+    else:
+        result = _extract_from_target(f"https://www.youtube.com/watch?v={resolved_id}")
 
-        set_cached_stream(cache_key, result)
-        return result
+    if not result or not result.get("stream_url"):
+        raise ValueError("No playable audio stream found for this track.")
+
+    set_cached_stream(cache_key, result)
+    return result
 
 
 @app.get("/api/search")
 async def search_songs(q: str):
-    if not q:
+    if not q or not q.strip():
         return {"results": []}
+
+    query = q.strip()
 
     def _search():
         if ytmusic:
             try:
-                songs = ytmusic.search(q, filter="songs", limit=12)
+                songs = ytmusic.search(query, filter="songs", limit=12)
                 results = []
                 seen_ids = set()
                 for item in songs or []:
@@ -375,40 +431,48 @@ async def search_songs(q: str):
             except Exception as e:
                 print(f"ytmusic search error: {e}")
 
-        try:
-            with yt_dlp.YoutubeDL(YDL_SEARCH_OPTS) as ydl:
-                info = ydl.extract_info(f"ytsearch15:{q} Topic", download=False)
-                entries = (info or {}).get("entries") or []
-                results = []
-                for entry in entries:
-                    if not entry:
-                        continue
-                    title = entry.get("title") or ""
-                    uploader = entry.get("uploader") or entry.get("channel") or ""
-                    duration = entry.get("duration") or 0
+        for search_expr in (f"ytsearch15:{query} Topic", f"ytsearch15:{query}"):
+            try:
+                with yt_dlp.YoutubeDL(YDL_SEARCH_OPTS) as ydl:
+                    info = ydl.extract_info(search_expr, download=False)
+                    entries = (info or {}).get("entries") or []
+                    results = []
+                    seen_ids = set()
+                    for entry in entries:
+                        if not entry:
+                            continue
+                        vid = entry.get("id")
+                        if not vid or vid in seen_ids:
+                            continue
+                        seen_ids.add(vid)
+                        title = entry.get("title") or ""
+                        uploader = entry.get("uploader") or entry.get("channel") or ""
+                        duration = entry.get("duration") or 0
 
-                    if duration and (duration > 600 or duration < 45):
-                        continue
-                    if NON_SONG_PATTERN.search(title):
-                        continue
+                        if duration and (duration > 600 or duration < 45):
+                            continue
+                        if NON_SONG_PATTERN.search(title):
+                            continue
 
-                    is_topic = "- Topic" in uploader
-                    clean_artist = re.sub(r"\s*-\s*Topic$", "", uploader, flags=re.IGNORECASE) or "Unknown Artist"
-                    results.append({
-                        "id": entry.get("id"),
-                        "title": title,
-                        "artist": clean_artist,
-                        "album": "Single",
-                        "_score": 0 if is_topic else 1,
-                    })
+                        is_topic = "- Topic" in uploader
+                        clean_artist = re.sub(r"\s*-\s*Topic$", "", uploader, flags=re.IGNORECASE) or "Unknown Artist"
+                        results.append({
+                            "id": vid,
+                            "title": title,
+                            "artist": clean_artist,
+                            "album": "Single",
+                            "_score": 0 if is_topic else 1,
+                        })
 
-                results.sort(key=lambda r: r["_score"])
-                for r in results:
-                    r.pop("_score", None)
-                return {"results": results[:10]}
-        except Exception as e:
-            print(f"yt_dlp search error: {e}")
-            return {"results": []}
+                    results.sort(key=lambda r: r["_score"])
+                    for r in results:
+                        r.pop("_score", None)
+                    if results:
+                        return {"results": results[:10]}
+            except Exception as e:
+                print(f"yt_dlp search error ({search_expr}): {e}")
+
+        return {"results": []}
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(EXECUTOR, _search)
@@ -416,6 +480,8 @@ async def search_songs(q: str):
 
 @app.get("/api/stream/{track_id}")
 async def get_audio_stream(track_id: str, q: str = ""):
+    if not track_id or track_id == "undefined":
+        raise HTTPException(status_code=400, detail="Invalid track_id")
     try:
         loop = asyncio.get_running_loop()
         data = await loop.run_in_executor(EXECUTOR, _extract_stream_sync, track_id, q)
@@ -427,6 +493,9 @@ async def get_audio_stream(track_id: str, q: str = ""):
 
 @app.get("/api/proxy-audio/{track_id}")
 async def proxy_audio(track_id: str, request: Request, q: str = ""):
+    if not track_id or track_id == "undefined":
+        raise HTTPException(status_code=400, detail="Invalid track_id")
+
     loop = asyncio.get_running_loop()
     data = await loop.run_in_executor(EXECUTOR, _extract_stream_sync, track_id, q)
     raw_url = data.get("stream_url")
@@ -434,14 +503,22 @@ async def proxy_audio(track_id: str, request: Request, q: str = ""):
         raise HTTPException(status_code=404, detail="Stream URL unavailable")
 
     req_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0.0.0 Safari/537.36"
+        ),
     }
     if "range" in request.headers:
         req_headers["Range"] = request.headers["range"]
 
     client = httpx.AsyncClient(follow_redirects=True, timeout=30.0)
-    upstream_req = client.build_request("GET", raw_url, headers=req_headers)
-    upstream_res = await client.send(upstream_req, stream=True)
+    try:
+        upstream_req = client.build_request("GET", raw_url, headers=req_headers)
+        upstream_res = await client.send(upstream_req, stream=True)
+    except Exception as e:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"Upstream audio error: {e}")
 
     forward_headers = {}
     for h in ("content-type", "content-length", "content-range", "accept-ranges"):
@@ -473,7 +550,7 @@ async def prefetch_tracks(request: Request):
     for t in tracks:
         tid = t.get("track_id") or t.get("id")
         q = f"{t.get('title', '')} {t.get('artist', '')}".strip()
-        if tid:
+        if tid and tid != "undefined":
             tasks.append(loop.run_in_executor(EXECUTOR, _extract_stream_sync, tid, q))
 
     if tasks:
@@ -698,6 +775,11 @@ async def get_lyrics(title: str = "", artist: str = "", track: str = "", refresh
     loop = asyncio.get_running_loop()
     lrc = await loop.run_in_executor(EXECUTOR, _fetch_lyrics_sync, cleaned, refresh)
     return {"lyrics": lrc}
+
+
+@app.get("/undefined")
+def ignore_undefined():
+    return JSONResponse(status_code=404, content={"detail": "Not found"})
 
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
