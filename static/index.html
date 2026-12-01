@@ -2,12 +2,10 @@
 <html lang="en" data-theme="dark">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>AeroWave — Ad-Free Personal Music Hub</title>
     <link rel="manifest" href="/static/manifest.json">
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
-    <meta name="theme-color" content="#090d16">
-    <link rel="manifest" href="/static/manifest.json">
     <meta name="theme-color" content="#090d16">
     <style>
         :root[data-theme="dark"] {
@@ -116,10 +114,19 @@
         }
         .pl-item:hover { background: var(--bg-hover); color: var(--accent); }
 
+        .sidebar-footer {
+            margin-top: auto;
+            padding: 10px;
+            font-size: 12px;
+            color: var(--text-muted);
+            border-top: 1px solid var(--border);
+        }
+
         main {
             display: flex;
             flex-direction: column;
             overflow: hidden;
+            min-width: 0;
         }
         header.topbar {
             padding: 16px 24px;
@@ -134,9 +141,17 @@
             max-width: 480px;
             display: flex;
             gap: 8px;
+            min-width: 0;
+        }
+        .topbar-actions {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-shrink: 0;
         }
         input[type="text"], select {
             width: 100%;
+            min-width: 0;
             padding: 10px 16px;
             border-radius: 20px;
             border: 1px solid var(--border);
@@ -158,6 +173,7 @@
             cursor: pointer;
             box-shadow: 0 0 12px var(--accent-glow);
             white-space: nowrap;
+            flex-shrink: 0;
         }
         .btn-ghost {
             background: var(--bg-surface);
@@ -168,8 +184,13 @@
             cursor: pointer;
             font-size: 12px;
             white-space: nowrap;
+            flex-shrink: 0;
         }
         .btn-ghost:hover { border-color: var(--accent); color: var(--accent); }
+
+        .mobile-lyrics-btn {
+            display: none;
+        }
 
         .heart-btn {
             background: none;
@@ -180,6 +201,7 @@
             align-items: center;
             justify-content: center;
             color: var(--text-muted);
+            flex-shrink: 0;
             transition: transform 0.18s cubic-bezier(0.175, 0.885, 0.32, 1.275), color 0.2s;
         }
         .heart-btn:hover {
@@ -265,6 +287,7 @@
             padding-bottom: 12px;
             margin-bottom: 10px;
             border-bottom: 1px solid var(--border);
+            gap: 6px;
         }
         .sync-controls {
             display: flex;
@@ -314,6 +337,7 @@
             grid-template-columns: 1fr 2fr 1fr;
             align-items: center;
             gap: 16px;
+            z-index: 30;
         }
         .now-playing-box {
             display: flex;
@@ -410,6 +434,166 @@
             display: none;
             z-index: 999;
         }
+
+        @media (max-width: 768px) {
+            body {
+                height: auto;
+                min-height: 100dvh;
+                display: flex;
+                flex-direction: column;
+                overflow-x: hidden;
+                overflow-y: auto;
+                padding-bottom: 132px;
+            }
+
+            aside.sidebar {
+                width: 100%;
+                border-right: none;
+                border-bottom: 1px solid var(--border);
+                padding: 10px 12px;
+                flex-direction: row;
+                align-items: center;
+                gap: 6px;
+                overflow-x: auto;
+                overflow-y: hidden;
+                flex-shrink: 0;
+            }
+
+            .brand {
+                padding: 4px 8px 4px 2px;
+                font-size: 16px;
+                flex-shrink: 0;
+            }
+
+            .nav-btn {
+                padding: 7px 10px;
+                font-size: 12px;
+                white-space: nowrap;
+                flex-shrink: 0;
+            }
+
+            .nav-btn:hover, .nav-btn.active {
+                box-shadow: inset 0 -2px 0 var(--accent);
+            }
+
+            .playlist-sidebar-list,
+            .sidebar-footer {
+                display: none;
+            }
+
+            main {
+                flex: 1;
+                width: 100%;
+                overflow: visible;
+            }
+
+            header.topbar {
+                padding: 10px 12px;
+                flex-wrap: wrap;
+                gap: 8px;
+            }
+
+            .search-bar {
+                order: 2;
+                flex: 1 1 100%;
+                max-width: 100%;
+            }
+
+            input[type="text"] {
+                font-size: 16px;
+                padding: 9px 14px;
+            }
+
+            .btn-accent {
+                padding: 9px 14px;
+                font-size: 13px;
+            }
+
+            .topbar-actions {
+                order: 1;
+                width: 100%;
+                justify-content: space-between;
+                gap: 6px;
+            }
+
+            .mobile-lyrics-btn {
+                display: inline-block;
+            }
+
+            .content-area {
+                padding: 14px 12px;
+                overflow: visible;
+            }
+
+            .track-row {
+                padding: 10px 12px;
+                gap: 6px;
+            }
+
+            .track-row .btn-ghost {
+                padding: 6px 8px;
+                font-size: 11px;
+            }
+
+            aside.lyrics-pane {
+                display: none;
+                position: fixed;
+                left: 0;
+                right: 0;
+                bottom: 124px;
+                height: 46dvh;
+                border-left: none;
+                border-top: 1px solid var(--border);
+                z-index: 45;
+                box-shadow: 0 -10px 25px rgba(0, 0, 0, 0.5);
+            }
+
+            aside.lyrics-pane.mobile-open {
+                display: flex;
+            }
+
+            footer.player-bar {
+                position: fixed;
+                left: 0;
+                right: 0;
+                bottom: 0;
+                height: auto;
+                min-height: 118px;
+                padding: 8px 12px calc(8px + env(safe-area-inset-bottom));
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                align-items: stretch;
+            }
+
+            .now-playing-box {
+                width: 100%;
+            }
+
+            .controls {
+                width: 100%;
+                gap: 4px;
+            }
+
+            .control-buttons {
+                gap: 16px;
+            }
+
+            .progress-row {
+                max-width: 100%;
+            }
+
+            .extra-controls {
+                display: none;
+            }
+
+            #toast {
+                bottom: 132px;
+                right: 12px;
+                left: 12px;
+                text-align: center;
+            }
+        }
     </style>
 </head>
 <body>
@@ -428,7 +612,7 @@
         <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--text-muted); padding: 4px 14px;">Playlists</div>
     </div>
 
-    <div style="margin-top: auto; padding: 10px; font-size: 12px; color: var(--text-muted); border-top: 1px solid var(--border);">
+    <div class="sidebar-footer">
         <div id="sleep-status">Sleep Timer: Off</div>
     </div>
 </aside>
@@ -436,16 +620,19 @@
 <!-- CENTER WORKSPACE -->
 <main>
     <header class="topbar">
+        <div class="topbar-actions">
+            <button class="btn-ghost mobile-lyrics-btn" onclick="toggleMobileLyrics()">🎤 Lyrics</button>
+            <div style="display: flex; align-items: center; gap: 8px;">
+                <button class="btn-ghost" onclick="toggleTheme()" id="theme-btn">☀️ Light</button>
+                <div id="auth-area">
+                    <a href="/auth/login"><button class="btn-ghost">Sync Gmail</button></a>
+                </div>
+            </div>
+        </div>
+
         <div class="search-bar">
             <input type="text" id="search-input" placeholder="Search songs, artists (100% Ad-Free)..." onkeypress="if(event.key==='Enter') searchSongs()">
             <button class="btn-accent" onclick="searchSongs()">Search</button>
-        </div>
-
-        <div style="display: flex; align-items: center; gap: 10px;">
-            <button class="btn-ghost" onclick="toggleTheme()" id="theme-btn">☀️ Light</button>
-            <div id="auth-area">
-                <a href="/auth/login"><button class="btn-ghost">Sync Gmail</button></a>
-            </div>
         </div>
     </header>
 
@@ -456,7 +643,7 @@
 </main>
 
 <!-- RIGHT LYRICS PANEL -->
-<aside class="lyrics-pane">
+<aside class="lyrics-pane" id="lyrics-pane">
     <div class="lyrics-header">
         <h3 style="color: var(--accent); font-size: 16px;">Synced Lyrics</h3>
         <div class="sync-controls" title="Fine-tune lyrics timing">
@@ -464,6 +651,7 @@
             <span id="offset-label" style="min-width: 36px; text-align: center;">0.0s</span>
             <button class="sync-btn" onclick="nudgeLyrics(0.5)">+0.5s</button>
             <button class="sync-btn" onclick="reloadCurrentLyrics()" title="Fetch fresh lyrics from server">↻</button>
+            <button class="sync-btn mobile-lyrics-btn" onclick="toggleMobileLyrics()" title="Close Lyrics">✕</button>
         </div>
     </div>
     <div id="lyrics-box"><p style="color: var(--text-muted);">Play a song to load live lyrics.</p></div>
@@ -531,8 +719,8 @@
     </div>
 </footer>
 
-<audio id="audio-player" preload="auto"></audio>
-<audio id="audio-preloader" preload="auto" muted style="display:none;"></audio>
+<audio id="audio-player" preload="auto" playsinline></audio>
+<audio id="audio-preloader" preload="auto" muted playsinline style="display:none;"></audio>
 
 <script>
     const audio = document.getElementById('audio-player');
@@ -557,6 +745,10 @@
     const SVG_HEART = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path></svg>`;
     const SVG_REPEAT_ALL = `<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M0 4.75A3.75 3.75 0 0 1 3.75 1h8.5A3.75 3.75 0 0 1 16 4.75v5a3.75 3.75 0 0 1-3.75 3.75H9.81l1.018 1.018a.75.75 0 1 1-1.06 1.06L6.939 12.75l2.829-2.828a.75.75 0 1 1 1.06 1.06L9.811 12h2.439a2.25 2.25 0 0 0 2.25-2.25v-5a2.25 2.25 0 0 0-2.25-2.25h-8.5A2.25 2.25 0 0 0 1.5 4.75v5A2.25 2.25 0 0 0 3.75 12H5v1.5H3.75A3.75 3.75 0 0 1 0 9.75v-5z"/></svg>`;
     const SVG_REPEAT_ONE = `<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M0 4.75A3.75 3.75 0 0 1 3.75 1h8.5A3.75 3.75 0 0 1 16 4.75v5a3.75 3.75 0 0 1-3.75 3.75H9.81l1.018 1.018a.75.75 0 1 1-1.06 1.06L6.939 12.75l2.829-2.828a.75.75 0 1 1 1.06 1.06L9.811 12h2.439a2.25 2.25 0 0 0 2.25-2.25v-5a2.25 2.25 0 0 0-2.25-2.25h-8.5A2.25 2.25 0 0 0 1.5 4.75v5A2.25 2.25 0 0 0 3.75 12H5v1.5H3.75A3.75 3.75 0 0 1 0 9.75v-5z"/><text x="6.5" y="10.5" font-size="6" font-weight="bold">1</text></svg>`;
+
+    function toggleMobileLyrics() {
+        document.getElementById('lyrics-pane').classList.toggle('mobile-open');
+    }
 
     function notifyAudioState(playing, reason) {
         fetch('/api/audio/state', {
@@ -671,7 +863,7 @@
         const data = await res.json();
         if (data.user) {
             document.getElementById('auth-area').innerHTML = `
-                <span style="font-size: 13px; color: var(--accent); margin-right: 8px;">${data.user.email}</span>
+                <span style="font-size: 12px; color: var(--accent); margin-right: 6px;">${data.user.email}</span>
                 <a href="/auth/logout"><button class="btn-ghost">Logout</button></a>
             `;
         }
@@ -783,8 +975,8 @@
             area.innerHTML = `
                 <h3 style="margin-bottom: 12px;">Import Spotify Playlist (Free — No Premium Needed)</h3>
                 <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 16px; line-height: 1.5;">
-                    1. In Spotify Desktop/Web, open <strong>Liked Songs</strong>, click the first song, scroll to the bottom, hold <strong>Shift</strong> and click the last song, then right-click &rarr; <strong>Add to playlist &rarr; New playlist</strong>.<br>
-                    2. Set that new playlist to <strong>Public</strong>, click <strong>... &rarr; Share &rarr; Copy link to playlist</strong>, and paste it below:
+1. In Spotify Desktop/Web, open <strong>Liked Songs</strong>, click the first song, scroll to the bottom, hold <strong>Shift</strong> and click the last song, then right-click &rarr; <strong>Add to playlist &rarr; New playlist</strong>.<br>
+2. Set that new playlist to <strong>Public</strong>, click <strong>... &rarr; Share &rarr; Copy link to playlist</strong>, and paste it below:
                 </p>
                 <div style="display: flex; flex-direction: column; gap: 12px; max-width: 500px; background: var(--bg-surface); padding: 20px; border-radius: 12px; border: 1px solid var(--border);">
                     <input type="text" id="sp-url" placeholder="https://open.spotify.com/playlist/...">
@@ -824,13 +1016,15 @@
     }
 
     async function searchSongs() {
-        const q = document.getElementById('search-input').value;
+        const inputEl = document.getElementById('search-input');
+        const q = inputEl.value.trim();
         if (!q) return;
+        inputEl.blur();
         switchTab('search', document.querySelector('.nav-btn'));
         document.getElementById('list-container').innerHTML = '<p style="color: var(--text-muted);">Searching...</p>';
         const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
         const data = await res.json();
-        queue = data.results;
+        queue = data.results || [];
         renderTrackList(queue, false);
         prefetchUpcoming(0);
     }
@@ -841,6 +1035,7 @@
         container.innerHTML = '';
         tracks.forEach((track, idx) => {
             const tid = track.track_id || track.id;
+            if (!tid) return;
             const isLiked = likedTrackIds.has(tid);
             const row = document.createElement('div');
             row.className = 'track-row' + (idx === currentIndex ? ' playing' : '');
@@ -848,7 +1043,7 @@
             row.innerHTML = `
                 <div style="flex: 1; min-width: 0;">
                     <div class="track-title" style="font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${track.title}</div>
-                    <div style="font-size: 12px; color: var(--text-muted);">${track.artist} • ${track.album || 'Single'}</div>
+                    <div style="font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${track.artist} • ${track.album || 'Single'}</div>
                 </div>
                 <button class="heart-btn ${isLiked ? 'liked' : ''}" onclick="event.stopPropagation(); toggleLikeByIndex(${idx}, this)" title="${isLiked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}">
                     ${SVG_HEART}
@@ -925,9 +1120,10 @@
         }
         const res = await fetch(`/api/stream/${tid}?q=${encodeURIComponent(searchQuery)}`);
         const data = await res.json();
-        if (data.stream_url) {
-            clientStreamCache.set(cacheKey, data.stream_url);
+        if (!res.ok || !data.stream_url) {
+            throw new Error(data.detail || 'Stream unavailable');
         }
+        clientStreamCache.set(cacheKey, data.stream_url);
         return data.stream_url;
     }
 
@@ -990,28 +1186,35 @@
             document.getElementById('lyrics-box').innerHTML = '<p style="color: var(--text-muted);">Loading synced lyrics...</p>';
         }
 
-        const [streamUrl, lrcText] = await Promise.all([
-            resolveStreamUrl(track),
-            resolveLyrics(track)
-        ]);
+        try {
+            const [streamUrl, lrcText] = await Promise.all([
+                resolveStreamUrl(track),
+                resolveLyrics(track)
+            ]);
 
-        if (token !== playRequestToken) return;
+            if (token !== playRequestToken) return;
 
-        audio.src = streamUrl;
-        audio.play();
-        document.getElementById('now-title').innerText = track.title;
-        setupMediaSession(track);
-        renderLyrics(lrcText);
+            audio.src = streamUrl;
+            await audio.play();
+            document.getElementById('now-title').innerText = track.title;
+            setupMediaSession(track);
+            renderLyrics(lrcText);
 
-        if (index + 1 < queue.length) {
-            prefetchUpcoming(index + 1);
+            if (index + 1 < queue.length) {
+                prefetchUpcoming(index + 1);
+            }
+        } catch (err) {
+            if (token !== playRequestToken) return;
+            document.getElementById('now-title').innerText = track.title;
+            document.getElementById('now-artist').innerText = err.message || 'Playback failed';
+            showToast(err.message || 'Could not play track');
         }
     }
 
     function togglePlay() {
         if (!audio.src) return;
         if (audio.paused) {
-            audio.play();
+            audio.play().catch(() => {});
         } else {
             audio.pause();
         }
@@ -1033,7 +1236,7 @@
     function nextTrack() {
         if (repeatMode === 2) {
             audio.currentTime = 0;
-            audio.play();
+            audio.play().catch(() => {});
             return;
         }
         if (isShuffle && queue.length > 1) {
