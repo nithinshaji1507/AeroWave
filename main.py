@@ -7,6 +7,8 @@ import asyncio
 from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor
 import httpx
+import psycopg2
+from psycopg2.extras import RealDictCursor
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
@@ -23,6 +25,8 @@ except Exception:
     ytmusic = None
 
 load_dotenv()
+
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 app = FastAPI()
 app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "dev-secret-key"))
@@ -65,17 +69,18 @@ oauth.register(
     client_kwargs={"scope": "openid email profile"},
 )
 
-# --- 2. DATABASE SETUP ---
+# --- 2. DATABASE SETUP (Postgres when DATABASE_URL is set, SQLite locally) ---
+def get_sqlite_conn():
+    return sqlite3.connect("music_hub.db")
+
+def get_pg_conn():
+    return psycopg2.connect(DATABASE_URL, sslmode="require")
+
 def init_db():
-    conn = sqlite3.connect("music_hub.db")
-    c = conn.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS lyrics (
-            query TEXT PRIMARY KEY,
-            lrc_text TEXT
-        )
-    """)
-    c.execute("""
+    # Local SQLite for short-lived stream cache (and local fallback)
+    s_conn = get_sqlite_conn()
+    sc = s_conn.cursor()
+    sc.execute("""
         CREATE TABLE IF NOT EXISTS stream_cache (
             cache_key TEXT PRIMARY KEY,
             stream_url TEXT,
@@ -83,20 +88,53 @@ def init_db():
             created_at REAL
         )
     """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS library (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_email TEXT,
-            track_id TEXT,
-            title TEXT,
-            artist TEXT,
-            album TEXT DEFAULT 'Single',
-            playlist_name TEXT DEFAULT 'Liked Songs',
-            UNIQUE(user_email, track_id, playlist_name)
-        )
-    """)
-    conn.commit()
-    conn.close()
+    if not DATABASE_URL:
+        sc.execute("""
+            CREATE TABLE IF NOT EXISTS lyrics (
+                query TEXT PRIMARY KEY,
+                lrc_text TEXT
+            )
+        """)
+        sc.execute("""
+            CREATE TABLE IF NOT EXISTS library (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_email TEXT,
+                track_id TEXT,
+                title TEXT,
+                artist TEXT,
+                album TEXT DEFAULT 'Single',
+                playlist_name TEXT DEFAULT 'Liked Songs',
+                UNIQUE(user_email, track_id, playlist_name)
+            )
+        """)
+    s_conn.commit()
+    s_conn.close()
+
+    # Persistent Postgres tables for lyrics & library across Render restarts
+    if DATABASE_URL:
+        p_conn = get_pg_conn()
+        pc = p_conn.cursor()
+        pc.execute("""
+            CREATE TABLE IF NOT EXISTS lyrics (
+                query TEXT PRIMARY KEY,
+                lrc_text TEXT
+            )
+        """)
+        pc.execute("""
+            CREATE TABLE IF NOT EXISTS library (
+                id SERIAL PRIMARY KEY,
+                user_email TEXT,
+                track_id TEXT,
+                title TEXT,
+                artist TEXT,
+                album TEXT DEFAULT 'Single',
+                playlist_name TEXT DEFAULT 'Liked Songs',
+                UNIQUE(user_email, track_id, playlist_name)
+            )
+        """)
+        p_conn.commit()
+        pc.close()
+        p_conn.close()
 
 init_db()
 
@@ -106,7 +144,7 @@ def get_cached_stream(key: str):
     if entry and (now - entry[0]) < CACHE_TTL:
         return entry[1]
 
-    conn = sqlite3.connect("music_hub.db")
+    conn = get_sqlite_conn()
     c = conn.cursor()
     c.execute("SELECT stream_url, title, created_at FROM stream_cache WHERE cache_key = ?", (key,))
     row = c.fetchone()
@@ -120,7 +158,7 @@ def get_cached_stream(key: str):
 def set_cached_stream(key: str, data: dict):
     now = time.time()
     STREAM_CACHE[key] = (now, data)
-    conn = sqlite3.connect("music_hub.db")
+    conn = get_sqlite_conn()
     c = conn.cursor()
     c.execute(
         "INSERT OR REPLACE INTO stream_cache (cache_key, stream_url, title, created_at) VALUES (?, ?, ?, ?)",
@@ -217,14 +255,27 @@ async def import_spotify_url(request: Request):
     if not imported_tracks:
         raise HTTPException(status_code=400, detail="No tracks found in this playlist.")
 
-    conn = sqlite3.connect("music_hub.db")
-    c = conn.cursor()
-    c.executemany("""
-        INSERT OR REPLACE INTO library (user_email, track_id, title, artist, album, playlist_name)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, imported_tracks)
-    conn.commit()
-    conn.close()
+    if DATABASE_URL:
+        conn = get_pg_conn()
+        c = conn.cursor()
+        c.executemany("""
+            INSERT INTO library (user_email, track_id, title, artist, album, playlist_name)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (user_email, track_id, playlist_name)
+            DO UPDATE SET title = EXCLUDED.title, artist = EXCLUDED.artist, album = EXCLUDED.album
+        """, imported_tracks)
+        conn.commit()
+        c.close()
+        conn.close()
+    else:
+        conn = get_sqlite_conn()
+        c = conn.cursor()
+        c.executemany("""
+            INSERT OR REPLACE INTO library (user_email, track_id, title, artist, album, playlist_name)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, imported_tracks)
+        conn.commit()
+        conn.close()
 
     return {"status": "imported", "count": len(imported_tracks), "playlist": pl_title}
 
@@ -397,12 +448,20 @@ async def prefetch_tracks(request: Request):
 @app.get("/api/library")
 def get_library(request: Request):
     user_email = get_current_user(request)
-    conn = sqlite3.connect("music_hub.db")
-    conn.row_factory = sqlite3.Row
-    c = conn.cursor()
-    c.execute("SELECT * FROM library WHERE user_email = ? ORDER BY id ASC", (user_email,))
-    tracks = [dict(row) for row in c.fetchall()]
-    conn.close()
+    if DATABASE_URL:
+        conn = get_pg_conn()
+        c = conn.cursor(cursor_factory=RealDictCursor)
+        c.execute("SELECT * FROM library WHERE user_email = %s ORDER BY id ASC", (user_email,))
+        tracks = [dict(row) for row in c.fetchall()]
+        c.close()
+        conn.close()
+    else:
+        conn = get_sqlite_conn()
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+        c.execute("SELECT * FROM library WHERE user_email = ? ORDER BY id ASC", (user_email,))
+        tracks = [dict(row) for row in c.fetchall()]
+        conn.close()
     return {"tracks": tracks}
 
 @app.post("/api/sync/like")
@@ -415,25 +474,45 @@ async def like_track(request: Request):
     album = data.get("album", "Single")
     playlist_name = data.get("playlist_name", "Liked Songs")
 
-    conn = sqlite3.connect("music_hub.db")
-    c = conn.cursor()
-    c.execute("""
-        INSERT OR IGNORE INTO library (user_email, track_id, title, artist, album, playlist_name)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (user_email, track_id, title, artist, album, playlist_name))
-    conn.commit()
-    conn.close()
+    if DATABASE_URL:
+        conn = get_pg_conn()
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO library (user_email, track_id, title, artist, album, playlist_name)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (user_email, track_id, playlist_name) DO NOTHING
+        """, (user_email, track_id, title, artist, album, playlist_name))
+        conn.commit()
+        c.close()
+        conn.close()
+    else:
+        conn = get_sqlite_conn()
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR IGNORE INTO library (user_email, track_id, title, artist, album, playlist_name)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (user_email, track_id, title, artist, album, playlist_name))
+        conn.commit()
+        conn.close()
 
     return {"status": "liked"}
 
 @app.delete("/api/library/remove/{track_id}")
 def remove_from_library(track_id: str, request: Request):
     user_email = get_current_user(request)
-    conn = sqlite3.connect("music_hub.db")
-    c = conn.cursor()
-    c.execute("DELETE FROM library WHERE user_email = ? AND track_id = ?", (user_email, track_id))
-    conn.commit()
-    conn.close()
+    if DATABASE_URL:
+        conn = get_pg_conn()
+        c = conn.cursor()
+        c.execute("DELETE FROM library WHERE user_email = %s AND track_id = %s", (user_email, track_id))
+        conn.commit()
+        c.close()
+        conn.close()
+    else:
+        conn = get_sqlite_conn()
+        c = conn.cursor()
+        c.execute("DELETE FROM library WHERE user_email = ? AND track_id = ?", (user_email, track_id))
+        conn.commit()
+        conn.close()
     return {"status": "removed"}
 
 def clean_query_for_lyrics(title: str, artist: str) -> str:
@@ -507,18 +586,52 @@ def fetch_spotify_lyrics(query: str) -> str | None:
     except Exception:
         return None
 
-def _fetch_lyrics_sync(cleaned: str, refresh: bool) -> str:
-    conn = sqlite3.connect("music_hub.db")
-    c = conn.cursor()
-
-    if not refresh:
-        c.execute("SELECT lrc_text FROM lyrics WHERE query = ?", (cleaned.lower(),))
+def _read_cached_lyrics(q_key: str) -> str | None:
+    if DATABASE_URL:
+        conn = get_pg_conn()
+        c = conn.cursor()
+        c.execute("SELECT lrc_text FROM lyrics WHERE query = %s", (q_key,))
         row = c.fetchone()
-        if row and "Lyrics not found" not in row[0]:
-            conn.close()
-            return row[0]
+        c.close()
+        conn.close()
+    else:
+        conn = get_sqlite_conn()
+        c = conn.cursor()
+        c.execute("SELECT lrc_text FROM lyrics WHERE query = ?", (q_key,))
+        row = c.fetchone()
+        conn.close()
 
+    if row and "Lyrics not found" not in row[0]:
+        return row[0]
+    return None
+
+def _write_cached_lyrics(q_key: str, lrc: str):
+    if DATABASE_URL:
+        conn = get_pg_conn()
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO lyrics (query, lrc_text)
+            VALUES (%s, %s)
+            ON CONFLICT (query) DO UPDATE SET lrc_text = EXCLUDED.lrc_text
+        """, (q_key, lrc))
+        conn.commit()
+        c.close()
+        conn.close()
+    else:
+        conn = get_sqlite_conn()
+        c = conn.cursor()
+        c.execute("INSERT OR REPLACE INTO lyrics (query, lrc_text) VALUES (?, ?)", (q_key, lrc))
+        conn.commit()
+        conn.close()
+
+def _fetch_lyrics_sync(cleaned: str, refresh: bool) -> str:
+    q_key = cleaned.lower()
     try:
+        if not refresh:
+            cached = _read_cached_lyrics(q_key)
+            if cached:
+                return cached
+
         lrc = fetch_spotify_lyrics(cleaned)
         if not lrc:
             lrc = syncedlyrics.search(cleaned, providers=["Musixmatch"])
@@ -529,12 +642,9 @@ def _fetch_lyrics_sync(cleaned: str, refresh: bool) -> str:
         if not lrc:
             lrc = "[00:00.00] Lyrics not found for this track."
 
-        c.execute("INSERT OR REPLACE INTO lyrics (query, lrc_text) VALUES (?, ?)", (cleaned.lower(), lrc))
-        conn.commit()
-        conn.close()
+        _write_cached_lyrics(q_key, lrc)
         return lrc
     except Exception as e:
-        conn.close()
         return f"[00:00.00] Error: {str(e)}"
 
 @app.get("/api/lyrics")
