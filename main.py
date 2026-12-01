@@ -33,7 +33,10 @@ app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "dev-se
 
 # --- THREAD POOL & REUSABLE YT-DLP OPTIONS ---
 EXECUTOR = ThreadPoolExecutor(max_workers=6)
-COOKIE_FILE = "cookies.txt" if os.path.exists("cookies.txt") else None
+COOKIE_FILE = next(
+    (p for p in ("/etc/secrets/cookies.txt", "cookies.txt") if os.path.exists(p)),
+    None,
+)
 
 YDL_SEARCH_OPTS = {
     "quiet": True,
