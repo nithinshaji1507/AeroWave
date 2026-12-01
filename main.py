@@ -80,7 +80,6 @@ def get_pg_conn():
     return psycopg2.connect(DATABASE_URL, sslmode="require")
 
 def init_db():
-    # Local SQLite for short-lived stream cache (and local fallback)
     s_conn = get_sqlite_conn()
     sc = s_conn.cursor()
     sc.execute("""
@@ -113,7 +112,6 @@ def init_db():
     s_conn.commit()
     s_conn.close()
 
-    # Persistent Postgres tables for lyrics & library across Render restarts
     if DATABASE_URL:
         p_conn = get_pg_conn()
         pc = p_conn.cursor()
@@ -306,7 +304,7 @@ def _extract_stream_sync(track_id: str, q: str) -> dict:
     with yt_dlp.YoutubeDL(YDL_STREAM_OPTS) as ydl:
         if resolved_id.startswith("sp_") and q:
             info = ydl.extract_info(f"ytsearch1:{q} Topic", download=False)
-            entries = info.get("entries", [])
+            entries = info.get("entries") or []
             if not entries:
                 raise ValueError("No matching audio stream found.")
             entry = entries[0]
@@ -329,7 +327,7 @@ async def search_songs(q: str):
                 songs = ytmusic.search(q, filter="songs", limit=12)
                 results = []
                 seen_ids = set()
-                for item in songs:
+                for item in songs or []:
                     vid = item.get("videoId")
                     if not vid or vid in seen_ids:
                         continue
@@ -345,43 +343,46 @@ async def search_songs(q: str):
                     })
                 if results:
                     return {"results": results}
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"ytmusic search error: {e}")
 
-        with yt_dlp.YoutubeDL(YDL_SEARCH_OPTS) as ydl:
-            info = ydl.extract_info(f"ytsearch15:{q} Topic", download=False)
-            entries = info.get("entries", [])
-            results = []
-            for entry in entries:
-                title = entry.get("title") or ""
-                uploader = entry.get("uploader") or entry.get("channel") or ""
-                duration = entry.get("duration") or 0
+        try:
+            with yt_dlp.YoutubeDL(YDL_SEARCH_OPTS) as ydl:
+                info = ydl.extract_info(f"ytsearch15:{q} Topic", download=False)
+                entries = (info or {}).get("entries") or []
+                results = []
+                for entry in entries:
+                    if not entry:
+                        continue
+                    title = entry.get("title") or ""
+                    uploader = entry.get("uploader") or entry.get("channel") or ""
+                    duration = entry.get("duration") or 0
 
-                if duration and (duration > 600 or duration < 45):
-                    continue
-                if NON_SONG_PATTERN.search(title):
-                    continue
+                    if duration and (duration > 600 or duration < 45):
+                        continue
+                    if NON_SONG_PATTERN.search(title):
+                        continue
 
-                is_topic = "- Topic" in uploader
-                clean_artist = re.sub(r"\s*-\s*Topic$", "", uploader, flags=re.IGNORECASE) or "Unknown Artist"
-                results.append({
-                    "id": entry.get("id"),
-                    "title": title,
-                    "artist": clean_artist,
-                    "album": "Single",
-                    "_score": 0 if is_topic else 1,
-                })
+                    is_topic = "- Topic" in uploader
+                    clean_artist = re.sub(r"\s*-\s*Topic$", "", uploader, flags=re.IGNORECASE) or "Unknown Artist"
+                    results.append({
+                        "id": entry.get("id"),
+                        "title": title,
+                        "artist": clean_artist,
+                        "album": "Single",
+                        "_score": 0 if is_topic else 1,
+                    })
 
-            results.sort(key=lambda r: r["_score"])
-            for r in results:
-                r.pop("_score", None)
-            return {"results": results[:10]}
+                results.sort(key=lambda r: r["_score"])
+                for r in results:
+                    r.pop("_score", None)
+                return {"results": results[:10]}
+        except Exception as e:
+            print(f"yt_dlp search error: {e}")
+            return {"results": []}
 
-    try:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(EXECUTOR, _search)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(EXECUTOR, _search)
 
 @app.get("/api/stream/{track_id}")
 async def get_audio_stream(track_id: str, q: str = ""):
