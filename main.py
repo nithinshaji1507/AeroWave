@@ -342,14 +342,19 @@ def _pick_stream_url(info: dict | None) -> tuple[str | None, str]:
 
 
 def _extract_from_target(target: str) -> dict | None:
-    option_sets = [
-        {**BASE_YDL_OPTS},
-        {**BASE_YDL_OPTS, "format": "best"},
-        {k: v for k, v in BASE_YDL_OPTS.items() if k != "cookiefile"},
-        {**{k: v for k, v in BASE_YDL_OPTS.items() if k != "cookiefile"}, "format": "best"},
+    no_cookie_base = {k: v for k, v in BASE_YDL_OPTS.items() if k != "cookiefile"}
+
+    attempts = [
+        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
+        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["ios"]}}},
+        {**BASE_YDL_OPTS, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
+        {**BASE_YDL_OPTS, "extractor_args": {"youtube": {"player_client": ["ios"]}}},
+        {**no_cookie_base},
     ]
+
     last_err = None
-    for opts in option_sets:
+    for opts in attempts:
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(target, download=False)
@@ -387,10 +392,21 @@ def _extract_stream_sync(track_id: str, q: str) -> dict:
         except Exception:
             pass
 
-    if resolved_id.startswith("sp_") and q:
-        result = _extract_from_target(f"ytsearch1:{q} Topic") or _extract_from_target(f"ytsearch1:{q}")
-    else:
-        result = _extract_from_target(f"https://www.youtube.com/watch?v={resolved_id}")
+    result = None
+    if not resolved_id.startswith("sp_"):
+        try:
+            result = _extract_from_target(f"https://www.youtube.com/watch?v={resolved_id}")
+        except Exception as e:
+            print(f"Direct stream extract error for {resolved_id}: {e}")
+
+    if not result and q:
+        for search_target in (f"ytsearch1:{q} Topic", f"ytsearch1:{q}"):
+            try:
+                result = _extract_from_target(search_target)
+                if result and result.get("stream_url"):
+                    break
+            except Exception as e:
+                print(f"Fallback search extract error ({search_target}): {e}")
 
     if not result or not result.get("stream_url"):
         raise ValueError("No playable audio stream found for this track.")
