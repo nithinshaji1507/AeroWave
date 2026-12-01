@@ -1,0 +1,554 @@
+import os
+import re
+import time
+import json
+import sqlite3
+import asyncio
+from urllib.parse import quote
+from concurrent.futures import ThreadPoolExecutor
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from starlette.middleware.sessions import SessionMiddleware
+from authlib.integrations.starlette_client import OAuth
+from dotenv import load_dotenv
+import yt_dlp
+import syncedlyrics
+
+try:
+    from ytmusicapi import YTMusic
+    ytmusic = YTMusic()
+except Exception:
+    ytmusic = None
+
+load_dotenv()
+
+app = FastAPI()
+app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "dev-secret-key"))
+
+# --- THREAD POOL & REUSABLE YT-DLP OPTIONS ---
+EXECUTOR = ThreadPoolExecutor(max_workers=6)
+COOKIE_FILE = "cookies.txt" if os.path.exists("cookies.txt") else None
+
+YDL_SEARCH_OPTS = {
+    "quiet": True,
+    "no_warnings": True,
+    "extract_flat": "in_playlist",
+    "skip_download": True,
+    **({"cookiefile": COOKIE_FILE} if COOKIE_FILE else {}),
+}
+
+YDL_STREAM_OPTS = {
+    "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+    "quiet": True,
+    "no_warnings": True,
+    "noplaylist": True,
+    "skip_download": True,
+    "geo_bypass": True,
+    "socket_timeout": 10,
+    **({"cookiefile": COOKIE_FILE} if COOKIE_FILE else {}),
+}
+
+# --- IN-MEMORY + SQLITE PERSISTENT STREAM CACHE (TTL: 4 Hours) ---
+STREAM_CACHE: dict[str, tuple[float, dict]] = {}
+CACHE_TTL = 14400
+PLAYBACK_SESSIONS: dict[str, dict] = {}
+
+# --- 1. GOOGLE OAUTH SETUP ---
+oauth = OAuth()
+oauth.register(
+    name="google",
+    client_id=os.getenv("GOOGLE_CLIENT_ID"),
+    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_kwargs={"scope": "openid email profile"},
+)
+
+# --- 2. DATABASE SETUP ---
+def init_db():
+    conn = sqlite3.connect("music_hub.db")
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS lyrics (
+            query TEXT PRIMARY KEY,
+            lrc_text TEXT
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS stream_cache (
+            cache_key TEXT PRIMARY KEY,
+            stream_url TEXT,
+            title TEXT,
+            created_at REAL
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS library (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_email TEXT,
+            track_id TEXT,
+            title TEXT,
+            artist TEXT,
+            album TEXT DEFAULT 'Single',
+            playlist_name TEXT DEFAULT 'Liked Songs',
+            UNIQUE(user_email, track_id, playlist_name)
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def get_cached_stream(key: str):
+    now = time.time()
+    entry = STREAM_CACHE.get(key)
+    if entry and (now - entry[0]) < CACHE_TTL:
+        return entry[1]
+
+    conn = sqlite3.connect("music_hub.db")
+    c = conn.cursor()
+    c.execute("SELECT stream_url, title, created_at FROM stream_cache WHERE cache_key = ?", (key,))
+    row = c.fetchone()
+    conn.close()
+    if row and (now - row[2]) < CACHE_TTL:
+        data = {"stream_url": row[0], "title": row[1]}
+        STREAM_CACHE[key] = (row[2], data)
+        return data
+    return None
+
+def set_cached_stream(key: str, data: dict):
+    now = time.time()
+    STREAM_CACHE[key] = (now, data)
+    conn = sqlite3.connect("music_hub.db")
+    c = conn.cursor()
+    c.execute(
+        "INSERT OR REPLACE INTO stream_cache (cache_key, stream_url, title, created_at) VALUES (?, ?, ?, ?)",
+        (key, data.get("stream_url"), data.get("title"), now),
+    )
+    conn.commit()
+    conn.close()
+
+def get_current_user(request: Request) -> str:
+    user = request.session.get("user")
+    return user["email"] if user else "guest@local"
+
+@app.post("/api/audio/state")
+async def update_audio_state(request: Request):
+    data = await request.json()
+    user_email = get_current_user(request)
+    PLAYBACK_SESSIONS[user_email] = {
+        "playing": bool(data.get("playing", False)),
+        "reason": data.get("reason", ""),
+        "updated_at": time.time(),
+    }
+    return {"status": "ok", "state": PLAYBACK_SESSIONS[user_email]}
+
+# --- 3. GOOGLE AUTH ROUTES ---
+@app.get("/auth/login")
+async def login(request: Request):
+    if not os.getenv("GOOGLE_CLIENT_ID"):
+        raise HTTPException(status_code=400, detail="Google Client ID not configured in .env")
+    redirect_uri = request.url_for("auth_callback")
+    return await oauth.google.authorize_redirect(request, redirect_uri)
+
+@app.get("/auth/callback")
+async def auth_callback(request: Request):
+    token = await oauth.google.authorize_access_token(request)
+    user = token.get("userinfo")
+    if user:
+        request.session["user"] = {
+            "email": user["email"],
+            "name": user.get("name"),
+        }
+    return RedirectResponse(url="/")
+
+@app.get("/auth/logout")
+async def logout(request: Request):
+    request.session.clear()
+    return RedirectResponse(url="/")
+
+@app.get("/api/me")
+def get_me(request: Request):
+    return {"user": request.session.get("user")}
+
+# --- 4. FREE SPOTIFY PUBLIC PLAYLIST LINK IMPORTER ---
+@app.post("/api/spotify/import-url")
+async def import_spotify_url(request: Request):
+    body = await request.json()
+    playlist_url = body.get("url", "").strip()
+    custom_name = body.get("name", "").strip()
+    user_email = get_current_user(request)
+
+    match = re.search(r"playlist/([a-zA-Z0-9]+)", playlist_url)
+    if not match:
+        raise HTTPException(status_code=400, detail="Invalid Spotify playlist URL.")
+
+    playlist_id = match.group(1)
+    embed_url = f"https://open.spotify.com/embed/playlist/{playlist_id}"
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        res = await client.get(embed_url, headers=headers)
+        if res.status_code != 200:
+            raise HTTPException(status_code=400, detail="Could not load playlist. Make sure it is set to Public in Spotify.")
+
+    script_match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', res.text)
+    if not script_match:
+        raise HTTPException(status_code=500, detail="Could not parse playlist tracks.")
+
+    data = json.loads(script_match.group(1))
+    try:
+        entity = data["props"]["pageProps"]["state"]["data"]["entity"]
+        pl_title = custom_name or entity.get("title") or "Spotify Playlist"
+        track_list = entity.get("trackList", [])
+    except KeyError:
+        raise HTTPException(status_code=500, detail="Unexpected Spotify page structure.")
+
+    imported_tracks = []
+    for idx, t in enumerate(track_list):
+        title = t.get("title")
+        artist = t.get("subtitle", "Unknown Artist")
+        uri = t.get("uri", f"track_{idx}")
+        if title:
+            track_id = f"sp_{uri.split(':')[-1]}"
+            imported_tracks.append((user_email, track_id, title, artist, pl_title, pl_title))
+
+    if not imported_tracks:
+        raise HTTPException(status_code=400, detail="No tracks found in this playlist.")
+
+    conn = sqlite3.connect("music_hub.db")
+    c = conn.cursor()
+    c.executemany("""
+        INSERT OR REPLACE INTO library (user_email, track_id, title, artist, album, playlist_name)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, imported_tracks)
+    conn.commit()
+    conn.close()
+
+    return {"status": "imported", "count": len(imported_tracks), "playlist": pl_title}
+
+# --- 5. SONGS-ONLY SEARCH, STREAMING, AUDIO PROXY & BATCH PREFETCH ---
+NON_SONG_PATTERN = re.compile(
+    r"(?i)\b(reaction|review|tutorial|lesson|karaoke|instrumental\s*cover|piano\s*cover|guitar\s*cover|"
+    r"8d\s*audio|slowed\s*\+?\s*reverb|nightcore|full\s*album|1\s*hour|loop|trailer|teaser|interview|podcast|episode)\b"
+)
+
+def _extract_stream_sync(track_id: str, q: str) -> dict:
+    cache_key = f"{track_id}:{q.lower().strip()}"
+    cached = get_cached_stream(cache_key)
+    if cached:
+        return cached
+
+    resolved_id = track_id
+    if track_id.startswith("sp_") and q and ytmusic:
+        try:
+            ytm_hits = ytmusic.search(q, filter="songs", limit=1)
+            if ytm_hits and ytm_hits[0].get("videoId"):
+                resolved_id = ytm_hits[0]["videoId"]
+        except Exception:
+            pass
+
+    with yt_dlp.YoutubeDL(YDL_STREAM_OPTS) as ydl:
+        if resolved_id.startswith("sp_") and q:
+            info = ydl.extract_info(f"ytsearch1:{q} Topic", download=False)
+            entries = info.get("entries", [])
+            if not entries:
+                raise ValueError("No matching audio stream found.")
+            entry = entries[0]
+            result = {"stream_url": entry.get("url"), "title": entry.get("title")}
+        else:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={resolved_id}", download=False)
+            result = {"stream_url": info.get("url"), "title": info.get("title")}
+
+        set_cached_stream(cache_key, result)
+        return result
+
+@app.get("/api/search")
+async def search_songs(q: str):
+    if not q:
+        return {"results": []}
+
+    def _search():
+        if ytmusic:
+            try:
+                songs = ytmusic.search(q, filter="songs", limit=12)
+                results = []
+                seen_ids = set()
+                for item in songs:
+                    vid = item.get("videoId")
+                    if not vid or vid in seen_ids:
+                        continue
+                    seen_ids.add(vid)
+                    artists = ", ".join(a.get("name", "") for a in item.get("artists", []) if a.get("name"))
+                    album_obj = item.get("album")
+                    album_name = album_obj.get("name") if isinstance(album_obj, dict) else "Single"
+                    results.append({
+                        "id": vid,
+                        "title": item.get("title", "Unknown Title"),
+                        "artist": artists or "Unknown Artist",
+                        "album": album_name or "Single",
+                    })
+                if results:
+                    return {"results": results}
+            except Exception:
+                pass
+
+        with yt_dlp.YoutubeDL(YDL_SEARCH_OPTS) as ydl:
+            info = ydl.extract_info(f"ytsearch15:{q} Topic", download=False)
+            entries = info.get("entries", [])
+            results = []
+            for entry in entries:
+                title = entry.get("title") or ""
+                uploader = entry.get("uploader") or entry.get("channel") or ""
+                duration = entry.get("duration") or 0
+
+                if duration and (duration > 600 or duration < 45):
+                    continue
+                if NON_SONG_PATTERN.search(title):
+                    continue
+
+                is_topic = "- Topic" in uploader
+                clean_artist = re.sub(r"\s*-\s*Topic$", "", uploader, flags=re.IGNORECASE) or "Unknown Artist"
+                results.append({
+                    "id": entry.get("id"),
+                    "title": title,
+                    "artist": clean_artist,
+                    "album": "Single",
+                    "_score": 0 if is_topic else 1,
+                })
+
+            results.sort(key=lambda r: r["_score"])
+            for r in results:
+                r.pop("_score", None)
+            return {"results": results[:10]}
+
+    try:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(EXECUTOR, _search)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/stream/{track_id}")
+async def get_audio_stream(track_id: str, q: str = ""):
+    try:
+        loop = asyncio.get_running_loop()
+        data = await loop.run_in_executor(EXECUTOR, _extract_stream_sync, track_id, q)
+        proxy_url = f"/api/proxy-audio/{track_id}?q={quote(q)}"
+        return {"stream_url": proxy_url, "title": data.get("title")}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/proxy-audio/{track_id}")
+async def proxy_audio(track_id: str, request: Request, q: str = ""):
+    loop = asyncio.get_running_loop()
+    data = await loop.run_in_executor(EXECUTOR, _extract_stream_sync, track_id, q)
+    raw_url = data.get("stream_url")
+    if not raw_url:
+        raise HTTPException(status_code=404, detail="Stream URL unavailable")
+
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+    if "range" in request.headers:
+        req_headers["Range"] = request.headers["range"]
+
+    client = httpx.AsyncClient(follow_redirects=True, timeout=30.0)
+    upstream_req = client.build_request("GET", raw_url, headers=req_headers)
+    upstream_res = await client.send(upstream_req, stream=True)
+
+    forward_headers = {}
+    for h in ("content-type", "content-length", "content-range", "accept-ranges"):
+        if h in upstream_res.headers:
+            forward_headers[h] = upstream_res.headers[h]
+
+    async def stream_generator():
+        try:
+            async for chunk in upstream_res.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await upstream_res.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        stream_generator(),
+        status_code=upstream_res.status_code,
+        headers=forward_headers,
+    )
+
+@app.post("/api/prefetch")
+async def prefetch_tracks(request: Request):
+    body = await request.json()
+    tracks = body.get("tracks", [])[:3]
+    loop = asyncio.get_running_loop()
+
+    tasks = []
+    for t in tracks:
+        tid = t.get("track_id") or t.get("id")
+        q = f"{t.get('title', '')} {t.get('artist', '')}".strip()
+        if tid:
+            tasks.append(loop.run_in_executor(EXECUTOR, _extract_stream_sync, tid, q))
+
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return {"status": "prefetched", "count": len(tasks)}
+
+# --- 6. LIBRARY, LIKES & 3-TIER LYRICS (SPOTIFY -> GENIUS -> OPEN) ---
+@app.get("/api/library")
+def get_library(request: Request):
+    user_email = get_current_user(request)
+    conn = sqlite3.connect("music_hub.db")
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+    c.execute("SELECT * FROM library WHERE user_email = ? ORDER BY id ASC", (user_email,))
+    tracks = [dict(row) for row in c.fetchall()]
+    conn.close()
+    return {"tracks": tracks}
+
+@app.post("/api/sync/like")
+async def like_track(request: Request):
+    data = await request.json()
+    user_email = get_current_user(request)
+    track_id = data.get("track_id") or data.get("id")
+    title = data["title"]
+    artist = data.get("artist", "Unknown Artist")
+    album = data.get("album", "Single")
+    playlist_name = data.get("playlist_name", "Liked Songs")
+
+    conn = sqlite3.connect("music_hub.db")
+    c = conn.cursor()
+    c.execute("""
+        INSERT OR IGNORE INTO library (user_email, track_id, title, artist, album, playlist_name)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (user_email, track_id, title, artist, album, playlist_name))
+    conn.commit()
+    conn.close()
+
+    return {"status": "liked"}
+
+@app.delete("/api/library/remove/{track_id}")
+def remove_from_library(track_id: str, request: Request):
+    user_email = get_current_user(request)
+    conn = sqlite3.connect("music_hub.db")
+    c = conn.cursor()
+    c.execute("DELETE FROM library WHERE user_email = ? AND track_id = ?", (user_email, track_id))
+    conn.commit()
+    conn.close()
+    return {"status": "removed"}
+
+def clean_query_for_lyrics(title: str, artist: str) -> str:
+    clean_t = re.sub(r"\(.*?\)|\[.*?\]", "", title)
+    clean_t = re.sub(r"(?i)(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|hd|4k|visualizer|mv)", "", clean_t)
+    clean_t = re.sub(r"\s+", " ", clean_t).strip()
+
+    clean_a = re.sub(r"(?i)(\s*-\s*topic|vevo|official)", "", artist).strip()
+    if clean_a and clean_a.lower() not in clean_t.lower():
+        return f"{clean_t} {clean_a}".strip()
+    return clean_t
+
+def fetch_spotify_lyrics(query: str) -> str | None:
+    sp_dc = os.getenv("SPOTIFY_SP_DC", "").strip()
+    if not sp_dc:
+        return None
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "app-platform": "WebPlayer",
+            "Cookie": f"sp_dc={sp_dc}",
+        }
+        with httpx.Client(timeout=5.0) as client:
+            token_res = client.get(
+                "https://open.spotify.com/get_access_token?reason=transport&productType=web_player",
+                headers=headers,
+            )
+            access_token = token_res.json().get("accessToken")
+            if not access_token:
+                return None
+
+            auth_headers = {**headers, "Authorization": f"Bearer {access_token}"}
+
+            search_res = client.get(
+                "https://api.spotify.com/v1/search",
+                params={"q": query, "type": "track", "limit": 1},
+                headers=auth_headers,
+            )
+            items = search_res.json().get("tracks", {}).get("items", [])
+            if not items:
+                return None
+            track_id = items[0]["id"]
+
+            lyr_res = client.get(
+                f"https://spclient.wg.spotify.com/color-lyrics/v2/track/{track_id}",
+                params={"format": "json", "vocalRemoval": "false"},
+                headers=auth_headers,
+            )
+            if lyr_res.status_code != 200:
+                return None
+
+            lyrics_obj = lyr_res.json().get("lyrics", {})
+            lines = lyrics_obj.get("lines", [])
+            sync_type = lyrics_obj.get("syncType", "")
+            lrc_lines = []
+
+            for line in lines:
+                words = line.get("words", "").strip()
+                if not words:
+                    continue
+                if sync_type == "LINE_SYNCED" and "startTimeMs" in line:
+                    ms_total = int(line["startTimeMs"])
+                    mins = ms_total // 60000
+                    secs = (ms_total % 60000) // 1000
+                    centis = (ms_total % 1000) // 10
+                    lrc_lines.append(f"[{mins:02d}:{secs:02d}.{centis:02d}] {words}")
+                else:
+                    lrc_lines.append(words)
+
+            return "\n".join(lrc_lines) if lrc_lines else None
+    except Exception:
+        return None
+
+def _fetch_lyrics_sync(cleaned: str, refresh: bool) -> str:
+    conn = sqlite3.connect("music_hub.db")
+    c = conn.cursor()
+
+    if not refresh:
+        c.execute("SELECT lrc_text FROM lyrics WHERE query = ?", (cleaned.lower(),))
+        row = c.fetchone()
+        if row and "Lyrics not found" not in row[0]:
+            conn.close()
+            return row[0]
+
+    try:
+        lrc = fetch_spotify_lyrics(cleaned)
+        if not lrc:
+            lrc = syncedlyrics.search(cleaned, providers=["Musixmatch"])
+        if not lrc:
+            lrc = syncedlyrics.search(cleaned, providers=["Genius"])
+        if not lrc:
+            lrc = syncedlyrics.search(cleaned, providers=["Lrclib", "NetEase", "Megalobiz"])
+        if not lrc:
+            lrc = "[00:00.00] Lyrics not found for this track."
+
+        c.execute("INSERT OR REPLACE INTO lyrics (query, lrc_text) VALUES (?, ?)", (cleaned.lower(), lrc))
+        conn.commit()
+        conn.close()
+        return lrc
+    except Exception as e:
+        conn.close()
+        return f"[00:00.00] Error: {str(e)}"
+
+@app.get("/api/lyrics")
+async def get_lyrics(title: str = "", artist: str = "", track: str = "", refresh: bool = False):
+    cleaned = clean_query_for_lyrics(title or track, artist)
+    loop = asyncio.get_running_loop()
+    lrc = await loop.run_in_executor(EXECUTOR, _fetch_lyrics_sync, cleaned, refresh)
+    return {"lyrics": lrc}
+
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
+@app.get("/")
+def read_root():
+    return FileResponse(
+        "static/index.html",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )

@@ -1,0 +1,5 @@
+cookies.txt
+.env
+venv/
+__pycache__/
+music_hub.db

@@ -1,0 +1,17 @@
+{
+  "name": "AeroWave",
+  "short_name": "AeroWave",
+  "description": "Ad-Free Personal Music Hub",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
