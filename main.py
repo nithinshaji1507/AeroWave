@@ -2,7 +2,6 @@ import os
 import re
 import time
 import json
-import base64
 import shutil
 import sqlite3
 import asyncio
@@ -11,7 +10,6 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from Crypto.Cipher import DES
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, JSONResponse
@@ -88,6 +86,12 @@ YDL_SEARCH_OPTS = {
     **BASE_YDL_OPTS,
     "extract_flat": "in_playlist",
 }
+
+AUDIUS_DISCOVERY_NODES = [
+    "https://discoveryprovider.audius.co",
+    "https://discoveryprovider2.audius.co",
+    "https://discoveryprovider3.audius.co",
+]
 
 # --- IN-MEMORY + SQLITE PERSISTENT STREAM CACHE (TTL: 4 Hours) ---
 STREAM_CACHE: dict[str, tuple[float, dict]] = {}
@@ -346,82 +350,28 @@ def _clean_song_query(q: str) -> str:
     return cleaned
 
 
-def _decrypt_saavn_url(enc_url: str) -> str:
-    cipher = DES.new(b"38346591", DES.MODE_ECB)
-    enc_bytes = base64.b64decode(enc_url.strip())
-    dec_bytes = cipher.decrypt(enc_bytes)
-    pad_len = dec_bytes[-1]
-    if 1 <= pad_len <= 8:
-        dec_bytes = dec_bytes[:-pad_len]
-    url = dec_bytes.decode("utf-8", errors="ignore").strip()
-    url = url.replace("_96.mp4", "_320.mp4").replace("_160.mp4", "_320.mp4")
-    return url
-
-
-def _extract_from_direct_saavn(query: str) -> dict | None:
-    clean_q = _clean_song_query(query)
-    if not clean_q:
-        return None
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-        ),
-        "Accept": "application/json",
-    }
-    try:
-        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
-            search_res = client.get(
-                "https://www.jiosaavn.com/api.php",
-                params={
-                    "__call": "search.getResults",
-                    "_format": "json",
-                    "_marker": "0",
-                    "api_version": "4",
-                    "ctx": "web6dot0",
-                    "n": "3",
-                    "p": "1",
-                    "q": clean_q,
-                },
-            )
-            if search_res.status_code != 200:
-                return None
-            data = search_res.json()
-            results = data.get("results") or []
-            for song in results:
-                more = song.get("more_info") or {}
-                enc_url = more.get("encrypted_media_url") or song.get("encrypted_media_url")
-                if enc_url:
-                    stream_url = _decrypt_saavn_url(enc_url)
-                    if stream_url.startswith("http"):
-                        title = song.get("title") or song.get("song") or clean_q
-                        return {"stream_url": stream_url, "title": title}
-    except Exception as e:
-        print(f"Direct Saavn extract error: {e}")
-    return None
-
-
 def _extract_from_audius(query: str) -> dict | None:
     clean_q = _clean_song_query(query)
     if not clean_q:
         return None
     headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
-    try:
-        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
-            res = client.get(
-                "https://discoveryprovider.audius.co/v1/tracks/search",
-                params={"query": clean_q, "limit": 3, "app_name": "AeroWave"},
-            )
-            if res.status_code != 200:
-                return None
-            tracks = res.json().get("data") or []
-            for track in tracks:
-                tid = track.get("id")
-                if tid and track.get("is_streamable", True):
-                    stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{tid}/stream?app_name=AeroWave"
-                    return {"stream_url": stream_url, "title": track.get("title") or clean_q}
-    except Exception as e:
-        print(f"Audius extract error: {e}")
+    with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
+        for node in AUDIUS_DISCOVERY_NODES:
+            try:
+                res = client.get(
+                    f"{node}/v1/tracks/search",
+                    params={"query": clean_q, "limit": 3, "app_name": "AeroWave"},
+                )
+                if res.status_code != 200:
+                    continue
+                tracks = res.json().get("data") or []
+                for track in tracks:
+                    tid = track.get("id")
+                    if tid and track.get("is_streamable", True):
+                        stream_url = f"{node}/v1/tracks/{tid}/stream?app_name=AeroWave"
+                        return {"stream_url": stream_url, "title": track.get("title") or clean_q}
+            except Exception:
+                continue
     return None
 
 
@@ -483,17 +433,14 @@ def _extract_stream_sync(track_id: str, q: str) -> dict | None:
         return cached
 
     result = None
-    if clean_q:
-        result = _extract_from_direct_saavn(clean_q)
-
-    if not result and clean_q:
-        result = _extract_from_audius(clean_q)
-
-    if not result and not track_id.startswith("sp_"):
+    if not track_id.startswith("sp_"):
         result = _extract_from_ydl(f"https://www.youtube.com/watch?v={track_id}")
 
     if not result and clean_q:
         result = _extract_from_ydl(f"ytsearch1:{clean_q}")
+
+    if not result and clean_q:
+        result = _extract_from_audius(clean_q)
 
     if result and result.get("stream_url"):
         set_cached_stream(cache_key, result)
