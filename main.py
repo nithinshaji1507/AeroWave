@@ -346,11 +346,12 @@ def _extract_from_target(target: str) -> dict | None:
     no_cookie_base = {k: v for k, v in BASE_YDL_OPTS.items() if k != "cookiefile"}
 
     attempts = [
-        {**BASE_YDL_OPTS, **cookie_opts},
-        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["web_safari", "web"]}}},
+        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["mweb"]}}},
         {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
+        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
+        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["mweb"]}}},
         {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
-        {**no_cookie_base},
     ]
 
     last_err = None
