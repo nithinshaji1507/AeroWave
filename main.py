@@ -58,8 +58,8 @@ BASE_YDL_OPTS = {
     "noplaylist": True,
     "skip_download": True,
     "geo_bypass": True,
-    "socket_timeout": 12,
-    "retries": 2,
+    "socket_timeout": 10,
+    "retries": 1,
     "http_headers": {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -74,6 +74,24 @@ YDL_SEARCH_OPTS = {
     **BASE_YDL_OPTS,
     "extract_flat": "in_playlist",
 }
+
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee",
+    "https://pipedapi.ducks.party",
+]
+
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yt.artemislena.eu",
+]
+
+SAAVN_INSTANCES = [
+    "https://saavn.dev/api",
+    "https://jiosaavn-api-privatecvc2.vercel.app",
+]
 
 # --- IN-MEMORY + SQLITE PERSISTENT STREAM CACHE (TTL: 4 Hours) ---
 STREAM_CACHE: dict[str, tuple[float, dict]] = {}
@@ -341,20 +359,78 @@ def _pick_stream_url(info: dict | None) -> tuple[str | None, str]:
     return None, title
 
 
-def _extract_from_target(target: str) -> dict | None:
+def _extract_from_piped_or_invidious(video_id: str) -> dict | None:
+    if not video_id or video_id.startswith("sp_"):
+        return None
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    with httpx.Client(timeout=7.0, follow_redirects=True, headers=headers) as client:
+        for base in PIPED_INSTANCES:
+            try:
+                res = client.get(f"{base}/streams/{video_id}")
+                if res.status_code != 200:
+                    continue
+                data = res.json()
+                audio_streams = data.get("audioStreams") or []
+                if audio_streams:
+                    audio_streams.sort(key=lambda s: s.get("bitrate", 0), reverse=True)
+                    url = audio_streams[0].get("url")
+                    if url:
+                        return {"stream_url": url, "title": data.get("title") or "Unknown Title"}
+            except Exception:
+                continue
+
+        for base in INVIDIOUS_INSTANCES:
+            try:
+                res = client.get(f"{base}/api/v1/videos/{video_id}")
+                if res.status_code != 200:
+                    continue
+                data = res.json()
+                adaptive = data.get("adaptiveFormats") or []
+                audio_only = [f for f in adaptive if str(f.get("type", "")).startswith("audio/") and f.get("url")]
+                if audio_only:
+                    audio_only.sort(key=lambda s: int(s.get("bitrate", 0) or 0), reverse=True)
+                    return {"stream_url": audio_only[0]["url"], "title": data.get("title") or "Unknown Title"}
+            except Exception:
+                continue
+    return None
+
+
+def _extract_from_saavn(query: str) -> dict | None:
+    if not query or not query.strip():
+        return None
+    clean_q = re.sub(r"\|.*$", "", query).strip()
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    with httpx.Client(timeout=7.0, follow_redirects=True, headers=headers) as client:
+        for base in SAAVN_INSTANCES:
+            try:
+                res = client.get(f"{base}/search/songs", params={"query": clean_q, "limit": 1})
+                if res.status_code != 200:
+                    continue
+                payload = res.json()
+                results = (payload.get("data") or {}).get("results") or []
+                if not results:
+                    continue
+                song = results[0]
+                downloads = song.get("downloadUrl") or []
+                if downloads:
+                    best = downloads[-1]
+                    url = best.get("url") or best.get("link")
+                    if url:
+                        return {"stream_url": url, "title": song.get("name") or clean_q}
+            except Exception:
+                continue
+    return None
+
+
+def _extract_from_ydl(target: str) -> dict | None:
     cookie_opts = {"cookiefile": COOKIE_FILE} if COOKIE_FILE and os.path.exists(COOKIE_FILE) else {}
     no_cookie_base = {k: v for k, v in BASE_YDL_OPTS.items() if k != "cookiefile"}
 
     attempts = [
-        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["mweb"]}}},
         {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
-        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
         {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
-        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["mweb"]}}},
-        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
     ]
 
-    last_err = None
     for opts in attempts:
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -367,11 +443,8 @@ def _extract_from_target(target: str) -> dict | None:
                 stream_url, title = _pick_stream_url(info)
                 if stream_url:
                     return {"stream_url": stream_url, "title": title}
-        except Exception as e:
-            last_err = e
+        except Exception:
             continue
-    if last_err:
-        raise last_err
     return None
 
 
@@ -395,19 +468,15 @@ def _extract_stream_sync(track_id: str, q: str) -> dict:
 
     result = None
     if not resolved_id.startswith("sp_"):
-        try:
-            result = _extract_from_target(f"https://www.youtube.com/watch?v={resolved_id}")
-        except Exception as e:
-            print(f"Direct stream extract error for {resolved_id}: {e}")
+        result = _extract_from_piped_or_invidious(resolved_id)
+        if not result:
+            result = _extract_from_ydl(f"https://www.youtube.com/watch?v={resolved_id}")
 
     if not result and q:
-        for search_target in (f"ytsearch1:{q} Topic", f"ytsearch1:{q}"):
-            try:
-                result = _extract_from_target(search_target)
-                if result and result.get("stream_url"):
-                    break
-            except Exception as e:
-                print(f"Fallback search extract error ({search_target}): {e}")
+        result = _extract_from_saavn(q)
+
+    if not result and q:
+        result = _extract_from_ydl(f"ytsearch1:{q} Topic")
 
     if not result or not result.get("stream_url"):
         raise ValueError("No playable audio stream found for this track.")
