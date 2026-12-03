@@ -2,7 +2,6 @@ import os
 import re
 import time
 import json
-import shutil
 import sqlite3
 import asyncio
 from urllib.parse import quote
@@ -16,87 +15,30 @@ from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse,
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
 from dotenv import load_dotenv
-import yt_dlp
 import syncedlyrics
-
-try:
-    from ytmusicapi import YTMusic
-    ytmusic = YTMusic()
-except Exception:
-    ytmusic = None
 
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
+JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID", "").strip()
 
 app = FastAPI()
 app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "dev-secret-key"))
 
-# --- THREAD POOL & COOKIE FILE SETUP ---
 EXECUTOR = ThreadPoolExecutor(max_workers=6)
-
-
-class _QuietYDLLogger:
-    def debug(self, msg):
-        pass
-
-    def warning(self, msg):
-        pass
-
-    def error(self, msg):
-        pass
-
-
-def _init_cookie_file() -> str | None:
-    for src in ("/etc/secrets/cookies.txt", "cookies.txt"):
-        if os.path.exists(src) and os.path.getsize(src) > 0:
-            dst = "/tmp/cookies.txt" if os.path.isdir("/tmp") else src
-            if dst != src:
-                try:
-                    shutil.copyfile(src, dst)
-                    return dst
-                except Exception:
-                    return src
-            return src
-    return None
-
-
-COOKIE_FILE = _init_cookie_file()
-
-BASE_YDL_OPTS = {
-    "quiet": True,
-    "no_warnings": True,
-    "logger": _QuietYDLLogger(),
-    "noplaylist": True,
-    "skip_download": True,
-    "geo_bypass": True,
-    "socket_timeout": 7,
-    "retries": 1,
-    "http_headers": {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/126.0.0.0 Safari/537.36"
-        ),
-    },
-    **({"cookiefile": COOKIE_FILE} if COOKIE_FILE else {}),
-}
-
-YDL_SEARCH_OPTS = {
-    **BASE_YDL_OPTS,
-    "extract_flat": "in_playlist",
-}
-
-AUDIUS_DISCOVERY_NODES = [
-    "https://discoveryprovider.audius.co",
-    "https://discoveryprovider2.audius.co",
-    "https://discoveryprovider3.audius.co",
-]
 
 # --- IN-MEMORY + SQLITE PERSISTENT STREAM CACHE (TTL: 4 Hours) ---
 STREAM_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL = 14400
 PLAYBACK_SESSIONS: dict[str, dict] = {}
+
+DEFAULT_AUDIUS_HOSTS = [
+    "https://discoveryprovider.audius.co",
+    "https://discoveryprovider2.audius.co",
+    "https://discoveryprovider3.audius.co",
+]
+_CACHED_AUDIUS_HOSTS: list[str] = []
+_AUDIUS_HOSTS_UPDATED_AT: float = 0.0
 
 # --- 1. GOOGLE OAUTH SETUP ---
 oauth = OAuth()
@@ -261,7 +203,7 @@ def get_me(request: Request):
     return {"user": request.session.get("user")}
 
 
-# --- 4. FREE SPOTIFY PUBLIC PLAYLIST LINK IMPORTER ---
+# --- 4. SPOTIFY PUBLIC PLAYLIST LINK IMPORTER ---
 @app.post("/api/spotify/import-url")
 async def import_spotify_url(request: Request):
     body = await request.json()
@@ -331,116 +273,205 @@ async def import_spotify_url(request: Request):
     return {"status": "imported", "count": len(imported_tracks), "playlist": pl_title}
 
 
-# --- 5. SONGS-ONLY SEARCH, STREAMING, AUDIO PROXY & BATCH PREFETCH ---
-NON_SONG_PATTERN = re.compile(
-    r"(?i)\b(reaction|review|tutorial|lesson|karaoke|instrumental\s*cover|piano\s*cover|guitar\s*cover|"
-    r"8d\s*audio|slowed\s*\+?\s*reverb|nightcore|full\s*album|1\s*hour|loop|trailer|teaser|interview|podcast|episode)\b"
-)
-
-
-def _clean_song_query(q: str) -> str:
+# --- 5. OPEN MUSIC PROVIDERS (AUDIUS + INTERNET ARCHIVE + JAMENDO) ---
+def _clean_query(q: str) -> str:
     cleaned = re.sub(r"\(.*?\)|\[.*?\]", " ", q or "")
     cleaned = re.sub(r"[|_]+", " ", cleaned)
     cleaned = re.sub(
-        r"(?i)\b(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|iplulyrics|hd|4k|visualizer|mv|music)\b",
+        r"(?i)\b(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|hd|4k|visualizer|mv|music)\b",
         " ",
         cleaned,
     )
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _extract_from_audius(query: str) -> dict | None:
-    clean_q = _clean_song_query(query)
-    if not clean_q:
-        return None
+def _get_audius_hosts(client: httpx.Client) -> list[str]:
+    global _CACHED_AUDIUS_HOSTS, _AUDIUS_HOSTS_UPDATED_AT
+    now = time.time()
+    if _CACHED_AUDIUS_HOSTS and (now - _AUDIUS_HOSTS_UPDATED_AT) < 1800:
+        return _CACHED_AUDIUS_HOSTS
+    try:
+        res = client.get("https://api.audius.co")
+        if res.status_code == 200:
+            hosts = [h.rstrip("/") for h in (res.json().get("data") or []) if isinstance(h, str) and h.startswith("http")]
+            if hosts:
+                _CACHED_AUDIUS_HOSTS = hosts[:5]
+                _AUDIUS_HOSTS_UPDATED_AT = now
+                return _CACHED_AUDIUS_HOSTS
+    except Exception:
+        pass
+    _CACHED_AUDIUS_HOSTS = DEFAULT_AUDIUS_HOSTS
+    _AUDIUS_HOSTS_UPDATED_AT = now
+    return _CACHED_AUDIUS_HOSTS
+
+
+def _search_audius(query: str, limit: int = 8) -> list[dict]:
     headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
-    with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
-        for node in AUDIUS_DISCOVERY_NODES:
+    with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
+        for host in _get_audius_hosts(client):
             try:
-                res = client.get(
-                    f"{node}/v1/tracks/search",
-                    params={"query": clean_q, "limit": 3, "app_name": "AeroWave"},
-                )
+                res = client.get(f"{host}/v1/tracks/search", params={"query": query, "limit": limit, "app_name": "AeroWave"})
                 if res.status_code != 200:
                     continue
                 tracks = res.json().get("data") or []
-                for track in tracks:
-                    tid = track.get("id")
-                    if tid and track.get("is_streamable", True):
-                        stream_url = f"{node}/v1/tracks/{tid}/stream?app_name=AeroWave"
-                        return {"stream_url": stream_url, "title": track.get("title") or clean_q}
+                out = []
+                for t in tracks:
+                    tid = t.get("id")
+                    if not tid or t.get("is_streamable") is False:
+                        continue
+                    user_obj = t.get("user") or {}
+                    artist = user_obj.get("name") or user_obj.get("handle") or "Unknown Artist"
+                    out.append({
+                        "id": f"aud_{tid}",
+                        "title": t.get("title") or "Unknown Title",
+                        "artist": artist,
+                        "album": t.get("genre") or "Audius",
+                        "_stream_url": f"{host}/v1/tracks/{tid}/stream?app_name=AeroWave",
+                    })
+                if out:
+                    return out
             except Exception:
                 continue
+    return []
+
+
+def _search_archive(query: str, limit: int = 6) -> list[dict]:
+    headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
+    try:
+        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
+            res = client.get(
+                "https://archive.org/advancedsearch.php",
+                params={
+                    "q": f"({query}) AND mediatype:(audio)",
+                    "fl[]": ["identifier", "title", "creator"],
+                    "rows": limit,
+                    "page": 1,
+                    "output": "json",
+                },
+            )
+            if res.status_code != 200:
+                return []
+            docs = ((res.json().get("response") or {}).get("docs")) or []
+            out = []
+            for doc in docs:
+                ident = doc.get("identifier")
+                if not ident:
+                    continue
+                creator = doc.get("creator")
+                if isinstance(creator, list):
+                    artist = ", ".join(str(x) for x in creator if x) or "Internet Archive"
+                else:
+                    artist = str(creator or "Internet Archive")
+                out.append({
+                    "id": f"ia_{ident}",
+                    "title": str(doc.get("title") or ident),
+                    "artist": artist,
+                    "album": "Internet Archive",
+                })
+            return out
+    except Exception:
+        return []
+
+
+def _resolve_archive_stream(identifier: str) -> str | None:
+    headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
+    try:
+        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
+            res = client.get(f"https://archive.org/metadata/{identifier}/files")
+            if res.status_code != 200:
+                return None
+            files = res.json().get("result") or []
+            for ext in (".mp3", ".ogg", ".flac", ".m4a", ".wav"):
+                for f in files:
+                    name = f.get("name") or ""
+                    if name.lower().endswith(ext):
+                        return f"https://archive.org/download/{identifier}/{quote(name)}"
+    except Exception:
+        return None
     return None
 
 
-def _pick_stream_url(info: dict | None) -> tuple[str | None, str]:
-    if not info:
-        return None, "Unknown Title"
-    title = info.get("title") or "Unknown Title"
-    if info.get("url"):
-        return info["url"], title
-    formats = info.get("formats") or []
-    for f in reversed(formats):
-        url = f.get("url")
-        if url and f.get("acodec") not in (None, "none") and f.get("vcodec") == "none":
-            return url, title
-    for f in reversed(formats):
-        url = f.get("url")
-        if url and f.get("acodec") != "none":
-            return url, title
-    for f in reversed(formats):
-        if f.get("url"):
-            return f["url"], title
-    return None, title
-
-
-def _extract_from_ydl(target: str) -> dict | None:
-    cookie_opts = {"cookiefile": COOKIE_FILE} if COOKIE_FILE and os.path.exists(COOKIE_FILE) else {}
-    no_cookie_base = {k: v for k, v in BASE_YDL_OPTS.items() if k != "cookiefile"}
-
-    attempts = [
-        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
-        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
-    ]
-
-    for opts in attempts:
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(target, download=False)
-                if info and "entries" in info:
-                    entries = [e for e in (info.get("entries") or []) if e]
-                    if not entries:
-                        continue
-                    info = entries[0]
-                stream_url, title = _pick_stream_url(info)
-                if stream_url:
-                    return {"stream_url": stream_url, "title": title}
-        except Exception:
-            continue
-    return None
+def _search_jamendo(query: str, limit: int = 6) -> list[dict]:
+    if not JAMENDO_CLIENT_ID:
+        return []
+    headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
+    try:
+        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
+            res = client.get(
+                "https://api.jamendo.com/v3.0/tracks/",
+                params={
+                    "client_id": JAMENDO_CLIENT_ID,
+                    "format": "json",
+                    "limit": limit,
+                    "search": query,
+                    "audioformat": "mp32",
+                },
+            )
+            if res.status_code != 200:
+                return []
+            rows = res.json().get("results") or []
+            out = []
+            for r in rows:
+                audio_url = r.get("audio")
+                if not audio_url:
+                    continue
+                out.append({
+                    "id": f"jam_{r.get('id')}",
+                    "title": r.get("name") or "Unknown Title",
+                    "artist": r.get("artist_name") or "Unknown Artist",
+                    "album": r.get("album_name") or "Jamendo",
+                    "_stream_url": audio_url,
+                })
+            return out
+    except Exception:
+        return []
 
 
 def _extract_stream_sync(track_id: str, q: str) -> dict | None:
     if not track_id or track_id == "undefined":
         return None
 
-    clean_q = _clean_song_query(q)
+    clean_q = _clean_query(q)
     cache_key = f"{track_id}:{clean_q.lower()}"
     cached = get_cached_stream(cache_key)
     if cached:
         return cached
 
     result = None
-    if not track_id.startswith("sp_"):
-        result = _extract_from_ydl(f"https://www.youtube.com/watch?v={track_id}")
+
+    if track_id.startswith("aud_"):
+        raw_tid = track_id[4:]
+        headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
+        with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
+            for host in _get_audius_hosts(client):
+                stream_url = f"{host}/v1/tracks/{raw_tid}/stream?app_name=AeroWave"
+                result = {"stream_url": stream_url, "title": clean_q or track_id}
+                break
+
+    elif track_id.startswith("ia_"):
+        ident = track_id[3:]
+        url = _resolve_archive_stream(ident)
+        if url:
+            result = {"stream_url": url, "title": clean_q or ident}
 
     if not result and clean_q:
-        result = _extract_from_ydl(f"ytsearch1:{clean_q}")
+        aud_hits = _search_audius(clean_q, limit=2)
+        if aud_hits and aud_hits[0].get("_stream_url"):
+            result = {"stream_url": aud_hits[0]["_stream_url"], "title": aud_hits[0]["title"]}
+
+    if not result and clean_q and JAMENDO_CLIENT_ID:
+        jam_hits = _search_jamendo(clean_q, limit=2)
+        if jam_hits and jam_hits[0].get("_stream_url"):
+            result = {"stream_url": jam_hits[0]["_stream_url"], "title": jam_hits[0]["title"]}
 
     if not result and clean_q:
-        result = _extract_from_audius(clean_q)
+        ia_hits = _search_archive(clean_q, limit=2)
+        for hit in ia_hits:
+            ident = hit["id"][3:]
+            url = _resolve_archive_stream(ident)
+            if url:
+                result = {"stream_url": url, "title": hit["title"]}
+                break
 
     if result and result.get("stream_url"):
         set_cached_stream(cache_key, result)
@@ -453,75 +484,24 @@ async def search_songs(q: str):
     if not q or not q.strip():
         return {"results": []}
 
-    query = q.strip()
+    query = _clean_query(q.strip()) or q.strip()
 
     def _search():
-        if ytmusic:
-            try:
-                songs = ytmusic.search(query, filter="songs", limit=12)
-                results = []
-                seen_ids = set()
-                for item in songs or []:
-                    vid = item.get("videoId")
-                    if not vid or vid in seen_ids:
-                        continue
-                    seen_ids.add(vid)
-                    artists = ", ".join(a.get("name", "") for a in item.get("artists", []) if a.get("name"))
-                    album_obj = item.get("album")
-                    album_name = album_obj.get("name") if isinstance(album_obj, dict) else "Single"
-                    results.append({
-                        "id": vid,
-                        "title": item.get("title", "Unknown Title"),
-                        "artist": artists or "Unknown Artist",
-                        "album": album_name or "Single",
-                    })
-                if results:
-                    return {"results": results}
-            except Exception as e:
-                print(f"ytmusic search error: {e}")
+        combined: list[dict] = []
+        seen_ids: set[str] = set()
 
-        for search_expr in (f"ytsearch15:{query} Topic", f"ytsearch15:{query}"):
-            try:
-                with yt_dlp.YoutubeDL(YDL_SEARCH_OPTS) as ydl:
-                    info = ydl.extract_info(search_expr, download=False)
-                    entries = (info or {}).get("entries") or []
-                    results = []
-                    seen_ids = set()
-                    for entry in entries:
-                        if not entry:
-                            continue
-                        vid = entry.get("id")
-                        if not vid or vid in seen_ids:
-                            continue
-                        seen_ids.add(vid)
-                        title = entry.get("title") or ""
-                        uploader = entry.get("uploader") or entry.get("channel") or ""
-                        duration = entry.get("duration") or 0
+        for provider_fn in (_search_audius, _search_jamendo, _search_archive):
+            for item in provider_fn(query, limit=6):
+                tid = item.get("id")
+                if not tid or tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                clean_item = {k: v for k, v in item.items() if not k.startswith("_")}
+                combined.append(clean_item)
+                if len(combined) >= 12:
+                    return {"results": combined}
 
-                        if duration and (duration > 600 or duration < 45):
-                            continue
-                        if NON_SONG_PATTERN.search(title):
-                            continue
-
-                        is_topic = "- Topic" in uploader
-                        clean_artist = re.sub(r"\s*-\s*Topic$", "", uploader, flags=re.IGNORECASE) or "Unknown Artist"
-                        results.append({
-                            "id": vid,
-                            "title": title,
-                            "artist": clean_artist,
-                            "album": "Single",
-                            "_score": 0 if is_topic else 1,
-                        })
-
-                    results.sort(key=lambda r: r["_score"])
-                    for r in results:
-                        r.pop("_score", None)
-                    if results:
-                        return {"results": results[:10]}
-            except Exception as e:
-                print(f"yt_dlp search error ({search_expr}): {e}")
-
-        return {"results": []}
+        return {"results": combined}
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(EXECUTOR, _search)
@@ -553,13 +533,7 @@ async def proxy_audio(track_id: str, request: Request, q: str = ""):
     if not raw_url:
         raise HTTPException(status_code=503, detail="Stream URL unavailable")
 
-    req_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/126.0.0.0 Safari/537.36"
-        ),
-    }
+    req_headers = {"User-Agent": "AeroWave/1.0"}
     if "range" in request.headers:
         req_headers["Range"] = request.headers["range"]
 
@@ -609,7 +583,7 @@ async def prefetch_tracks(request: Request):
     return {"status": "prefetched", "count": len(tasks)}
 
 
-# --- 6. LIBRARY, LIKES & 3-TIER LYRICS (SPOTIFY -> GENIUS -> OPEN) ---
+# --- 6. LIBRARY, LIKES & LYRICS ---
 @app.get("/api/library")
 def get_library(request: Request):
     user_email = get_current_user(request)
@@ -694,68 +668,6 @@ def clean_query_for_lyrics(title: str, artist: str) -> str:
     return clean_t
 
 
-def fetch_spotify_lyrics(query: str) -> str | None:
-    sp_dc = os.getenv("SPOTIFY_SP_DC", "").strip()
-    if not sp_dc:
-        return None
-    try:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "app-platform": "WebPlayer",
-            "Cookie": f"sp_dc={sp_dc}",
-        }
-        with httpx.Client(timeout=5.0) as client:
-            token_res = client.get(
-                "https://open.spotify.com/get_access_token?reason=transport&productType=web_player",
-                headers=headers,
-            )
-            access_token = token_res.json().get("accessToken")
-            if not access_token:
-                return None
-
-            auth_headers = {**headers, "Authorization": f"Bearer {access_token}"}
-
-            search_res = client.get(
-                "https://api.spotify.com/v1/search",
-                params={"q": query, "type": "track", "limit": 1},
-                headers=auth_headers,
-            )
-            items = search_res.json().get("tracks", {}).get("items", [])
-            if not items:
-                return None
-            track_id = items[0]["id"]
-
-            lyr_res = client.get(
-                f"https://spclient.wg.spotify.com/color-lyrics/v2/track/{track_id}",
-                params={"format": "json", "vocalRemoval": "false"},
-                headers=auth_headers,
-            )
-            if lyr_res.status_code != 200:
-                return None
-
-            lyrics_obj = lyr_res.json().get("lyrics", {})
-            lines = lyrics_obj.get("lines", [])
-            sync_type = lyrics_obj.get("syncType", "")
-            lrc_lines = []
-
-            for line in lines:
-                words = line.get("words", "").strip()
-                if not words:
-                    continue
-                if sync_type == "LINE_SYNCED" and "startTimeMs" in line:
-                    ms_total = int(line["startTimeMs"])
-                    mins = ms_total // 60000
-                    secs = (ms_total % 60000) // 1000
-                    centis = (ms_total % 1000) // 10
-                    lrc_lines.append(f"[{mins:02d}:{secs:02d}.{centis:02d}] {words}")
-                else:
-                    lrc_lines.append(words)
-
-            return "\n".join(lrc_lines) if lrc_lines else None
-    except Exception:
-        return None
-
-
 def _read_cached_lyrics(q_key: str) -> str | None:
     if DATABASE_URL:
         conn = get_pg_conn()
@@ -804,13 +716,7 @@ def _fetch_lyrics_sync(cleaned: str, refresh: bool) -> str:
             if cached:
                 return cached
 
-        lrc = fetch_spotify_lyrics(cleaned)
-        if not lrc:
-            lrc = syncedlyrics.search(cleaned, providers=["Musixmatch"])
-        if not lrc:
-            lrc = syncedlyrics.search(cleaned, providers=["Genius"])
-        if not lrc:
-            lrc = syncedlyrics.search(cleaned, providers=["Lrclib", "NetEase", "Megalobiz"])
+        lrc = syncedlyrics.search(cleaned, providers=["Lrclib", "Musixmatch", "Genius", "NetEase", "Megalobiz"])
         if not lrc:
             lrc = "[00:00.00] Lyrics not found for this track."
 
