@@ -2,6 +2,7 @@ import os
 import re
 import time
 import json
+import base64
 import shutil
 import sqlite3
 import asyncio
@@ -10,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 import psycopg2
 from psycopg2.extras import RealDictCursor
+from Crypto.Cipher import DES
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, JSONResponse
@@ -86,27 +88,6 @@ YDL_SEARCH_OPTS = {
     **BASE_YDL_OPTS,
     "extract_flat": "in_playlist",
 }
-
-PIPED_INSTANCES = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
-    "https://api.piped.private.coffee",
-    "https://pipedapi.ducks.party",
-    "https://piped-api.lunar.icu",
-]
-
-INVIDIOUS_INSTANCES = [
-    "https://inv.nadeko.net",
-    "https://invidious.nerdvpn.de",
-    "https://yt.artemislena.eu",
-    "https://invidious.privacyredirect.com",
-]
-
-SAAVN_INSTANCES = [
-    "https://saavn.dev/api",
-    "https://jiosaavn-api-privatecvc2.vercel.app",
-    "https://jiosavan-api-with-playlist.vercel.app/api",
-]
 
 # --- IN-MEMORY + SQLITE PERSISTENT STREAM CACHE (TTL: 4 Hours) ---
 STREAM_CACHE: dict[str, tuple[float, dict]] = {}
@@ -365,6 +346,85 @@ def _clean_song_query(q: str) -> str:
     return cleaned
 
 
+def _decrypt_saavn_url(enc_url: str) -> str:
+    cipher = DES.new(b"38346591", DES.MODE_ECB)
+    enc_bytes = base64.b64decode(enc_url.strip())
+    dec_bytes = cipher.decrypt(enc_bytes)
+    pad_len = dec_bytes[-1]
+    if 1 <= pad_len <= 8:
+        dec_bytes = dec_bytes[:-pad_len]
+    url = dec_bytes.decode("utf-8", errors="ignore").strip()
+    url = url.replace("_96.mp4", "_320.mp4").replace("_160.mp4", "_320.mp4")
+    return url
+
+
+def _extract_from_direct_saavn(query: str) -> dict | None:
+    clean_q = _clean_song_query(query)
+    if not clean_q:
+        return None
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json",
+    }
+    try:
+        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
+            search_res = client.get(
+                "https://www.jiosaavn.com/api.php",
+                params={
+                    "__call": "search.getResults",
+                    "_format": "json",
+                    "_marker": "0",
+                    "api_version": "4",
+                    "ctx": "web6dot0",
+                    "n": "3",
+                    "p": "1",
+                    "q": clean_q,
+                },
+            )
+            if search_res.status_code != 200:
+                return None
+            data = search_res.json()
+            results = data.get("results") or []
+            for song in results:
+                more = song.get("more_info") or {}
+                enc_url = more.get("encrypted_media_url") or song.get("encrypted_media_url")
+                if enc_url:
+                    stream_url = _decrypt_saavn_url(enc_url)
+                    if stream_url.startswith("http"):
+                        title = song.get("title") or song.get("song") or clean_q
+                        return {"stream_url": stream_url, "title": title}
+    except Exception as e:
+        print(f"Direct Saavn extract error: {e}")
+    return None
+
+
+def _extract_from_audius(query: str) -> dict | None:
+    clean_q = _clean_song_query(query)
+    if not clean_q:
+        return None
+    headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
+    try:
+        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
+            res = client.get(
+                "https://discoveryprovider.audius.co/v1/tracks/search",
+                params={"query": clean_q, "limit": 3, "app_name": "AeroWave"},
+            )
+            if res.status_code != 200:
+                return None
+            tracks = res.json().get("data") or []
+            for track in tracks:
+                tid = track.get("id")
+                if tid and track.get("is_streamable", True):
+                    stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{tid}/stream?app_name=AeroWave"
+                    return {"stream_url": stream_url, "title": track.get("title") or clean_q}
+    except Exception as e:
+        print(f"Audius extract error: {e}")
+    return None
+
+
 def _pick_stream_url(info: dict | None) -> tuple[str | None, str]:
     if not info:
         return None, "Unknown Title"
@@ -384,70 +444,6 @@ def _pick_stream_url(info: dict | None) -> tuple[str | None, str]:
         if f.get("url"):
             return f["url"], title
     return None, title
-
-
-def _extract_from_piped_or_invidious(video_id: str) -> dict | None:
-    if not video_id or video_id.startswith("sp_"):
-        return None
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    with httpx.Client(timeout=4.0, follow_redirects=True, headers=headers) as client:
-        for base in PIPED_INSTANCES:
-            try:
-                res = client.get(f"{base}/streams/{video_id}")
-                if res.status_code != 200:
-                    continue
-                data = res.json()
-                audio_streams = data.get("audioStreams") or []
-                if audio_streams:
-                    audio_streams.sort(key=lambda s: s.get("bitrate", 0), reverse=True)
-                    url = audio_streams[0].get("url")
-                    if url:
-                        return {"stream_url": url, "title": data.get("title") or "Unknown Title"}
-            except Exception:
-                continue
-
-        for base in INVIDIOUS_INSTANCES:
-            try:
-                res = client.get(f"{base}/api/v1/videos/{video_id}")
-                if res.status_code != 200:
-                    continue
-                data = res.json()
-                adaptive = data.get("adaptiveFormats") or []
-                audio_only = [f for f in adaptive if str(f.get("type", "")).startswith("audio/") and f.get("url")]
-                if audio_only:
-                    audio_only.sort(key=lambda s: int(s.get("bitrate", 0) or 0), reverse=True)
-                    return {"stream_url": audio_only[0]["url"], "title": data.get("title") or "Unknown Title"}
-            except Exception:
-                continue
-    return None
-
-
-def _extract_from_saavn(query: str) -> dict | None:
-    clean_q = _clean_song_query(query)
-    if not clean_q:
-        return None
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    with httpx.Client(timeout=4.5, follow_redirects=True, headers=headers) as client:
-        for base in SAAVN_INSTANCES:
-            try:
-                res = client.get(f"{base}/search/songs", params={"query": clean_q, "limit": 1})
-                if res.status_code != 200:
-                    continue
-                payload = res.json()
-                data_obj = payload.get("data")
-                results = data_obj.get("results") if isinstance(data_obj, dict) else payload.get("results")
-                if not results:
-                    continue
-                song = results[0]
-                downloads = song.get("downloadUrl") or []
-                if isinstance(downloads, list) and downloads:
-                    for item in reversed(downloads):
-                        url = item.get("url") or item.get("link") if isinstance(item, dict) else None
-                        if url:
-                            return {"stream_url": url, "title": song.get("name") or clean_q}
-            except Exception:
-                continue
-    return None
 
 
 def _extract_from_ydl(target: str) -> dict | None:
@@ -486,24 +482,15 @@ def _extract_stream_sync(track_id: str, q: str) -> dict | None:
     if cached:
         return cached
 
-    resolved_id = track_id
-    if track_id.startswith("sp_") and clean_q and ytmusic:
-        try:
-            ytm_hits = ytmusic.search(clean_q, filter="songs", limit=1)
-            if ytm_hits and ytm_hits[0].get("videoId"):
-                resolved_id = ytm_hits[0]["videoId"]
-        except Exception:
-            pass
-
     result = None
     if clean_q:
-        result = _extract_from_saavn(clean_q)
+        result = _extract_from_direct_saavn(clean_q)
 
-    if not result and not resolved_id.startswith("sp_"):
-        result = _extract_from_piped_or_invidious(resolved_id)
+    if not result and clean_q:
+        result = _extract_from_audius(clean_q)
 
-    if not result and not resolved_id.startswith("sp_"):
-        result = _extract_from_ydl(f"https://www.youtube.com/watch?v={resolved_id}")
+    if not result and not track_id.startswith("sp_"):
+        result = _extract_from_ydl(f"https://www.youtube.com/watch?v={track_id}")
 
     if not result and clean_q:
         result = _extract_from_ydl(f"ytsearch1:{clean_q}")
@@ -602,7 +589,7 @@ async def get_audio_stream(track_id: str, q: str = ""):
     if not data or not data.get("stream_url"):
         return JSONResponse(
             status_code=503,
-            content={"detail": "Audio stream temporarily unavailable on cloud server."},
+            content={"detail": "Audio stream temporarily unavailable."},
         )
     proxy_url = f"/api/proxy-audio/{track_id}?q={quote(q)}"
     return {"stream_url": proxy_url, "title": data.get("title")}
