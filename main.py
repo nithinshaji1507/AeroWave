@@ -70,7 +70,7 @@ BASE_YDL_OPTS = {
     "noplaylist": True,
     "skip_download": True,
     "geo_bypass": True,
-    "socket_timeout": 8,
+    "socket_timeout": 7,
     "retries": 1,
     "http_headers": {
         "User-Agent": (
@@ -92,17 +92,20 @@ PIPED_INSTANCES = [
     "https://pipedapi.adminforge.de",
     "https://api.piped.private.coffee",
     "https://pipedapi.ducks.party",
+    "https://piped-api.lunar.icu",
 ]
 
 INVIDIOUS_INSTANCES = [
     "https://inv.nadeko.net",
     "https://invidious.nerdvpn.de",
     "https://yt.artemislena.eu",
+    "https://invidious.privacyredirect.com",
 ]
 
 SAAVN_INSTANCES = [
     "https://saavn.dev/api",
     "https://jiosaavn-api-privatecvc2.vercel.app",
+    "https://jiosavan-api-with-playlist.vercel.app/api",
 ]
 
 # --- IN-MEMORY + SQLITE PERSISTENT STREAM CACHE (TTL: 4 Hours) ---
@@ -350,6 +353,18 @@ NON_SONG_PATTERN = re.compile(
 )
 
 
+def _clean_song_query(q: str) -> str:
+    cleaned = re.sub(r"\(.*?\)|\[.*?\]", " ", q or "")
+    cleaned = re.sub(r"[|_]+", " ", cleaned)
+    cleaned = re.sub(
+        r"(?i)\b(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|iplulyrics|hd|4k|visualizer|mv|music)\b",
+        " ",
+        cleaned,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def _pick_stream_url(info: dict | None) -> tuple[str | None, str]:
     if not info:
         return None, "Unknown Title"
@@ -375,7 +390,7 @@ def _extract_from_piped_or_invidious(video_id: str) -> dict | None:
     if not video_id or video_id.startswith("sp_"):
         return None
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
+    with httpx.Client(timeout=4.0, follow_redirects=True, headers=headers) as client:
         for base in PIPED_INSTANCES:
             try:
                 res = client.get(f"{base}/streams/{video_id}")
@@ -408,27 +423,28 @@ def _extract_from_piped_or_invidious(video_id: str) -> dict | None:
 
 
 def _extract_from_saavn(query: str) -> dict | None:
-    if not query or not query.strip():
+    clean_q = _clean_song_query(query)
+    if not clean_q:
         return None
-    clean_q = re.sub(r"\|.*$", "", query).strip()
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
+    with httpx.Client(timeout=4.5, follow_redirects=True, headers=headers) as client:
         for base in SAAVN_INSTANCES:
             try:
                 res = client.get(f"{base}/search/songs", params={"query": clean_q, "limit": 1})
                 if res.status_code != 200:
                     continue
                 payload = res.json()
-                results = (payload.get("data") or {}).get("results") or []
+                data_obj = payload.get("data")
+                results = data_obj.get("results") if isinstance(data_obj, dict) else payload.get("results")
                 if not results:
                     continue
                 song = results[0]
                 downloads = song.get("downloadUrl") or []
-                if downloads:
-                    best = downloads[-1]
-                    url = best.get("url") or best.get("link")
-                    if url:
-                        return {"stream_url": url, "title": song.get("name") or clean_q}
+                if isinstance(downloads, list) and downloads:
+                    for item in reversed(downloads):
+                        url = item.get("url") or item.get("link") if isinstance(item, dict) else None
+                        if url:
+                            return {"stream_url": url, "title": song.get("name") or clean_q}
             except Exception:
                 continue
     return None
@@ -460,41 +476,42 @@ def _extract_from_ydl(target: str) -> dict | None:
     return None
 
 
-def _extract_stream_sync(track_id: str, q: str) -> dict:
+def _extract_stream_sync(track_id: str, q: str) -> dict | None:
     if not track_id or track_id == "undefined":
-        raise ValueError("Invalid track ID.")
+        return None
 
-    cache_key = f"{track_id}:{q.lower().strip()}"
+    clean_q = _clean_song_query(q)
+    cache_key = f"{track_id}:{clean_q.lower()}"
     cached = get_cached_stream(cache_key)
     if cached:
         return cached
 
     resolved_id = track_id
-    if track_id.startswith("sp_") and q and ytmusic:
+    if track_id.startswith("sp_") and clean_q and ytmusic:
         try:
-            ytm_hits = ytmusic.search(q, filter="songs", limit=1)
+            ytm_hits = ytmusic.search(clean_q, filter="songs", limit=1)
             if ytm_hits and ytm_hits[0].get("videoId"):
                 resolved_id = ytm_hits[0]["videoId"]
         except Exception:
             pass
 
     result = None
-    if not resolved_id.startswith("sp_"):
+    if clean_q:
+        result = _extract_from_saavn(clean_q)
+
+    if not result and not resolved_id.startswith("sp_"):
         result = _extract_from_piped_or_invidious(resolved_id)
-        if not result:
-            result = _extract_from_ydl(f"https://www.youtube.com/watch?v={resolved_id}")
 
-    if not result and q:
-        result = _extract_from_saavn(q)
+    if not result and not resolved_id.startswith("sp_"):
+        result = _extract_from_ydl(f"https://www.youtube.com/watch?v={resolved_id}")
 
-    if not result and q:
-        result = _extract_from_ydl(f"ytsearch1:{q} Topic")
+    if not result and clean_q:
+        result = _extract_from_ydl(f"ytsearch1:{clean_q}")
 
-    if not result or not result.get("stream_url"):
-        raise ValueError("No playable audio stream found for this track.")
-
-    set_cached_stream(cache_key, result)
-    return result
+    if result and result.get("stream_url"):
+        set_cached_stream(cache_key, result)
+        return result
+    return None
 
 
 @app.get("/api/search")
@@ -580,13 +597,15 @@ async def search_songs(q: str):
 async def get_audio_stream(track_id: str, q: str = ""):
     if not track_id or track_id == "undefined":
         raise HTTPException(status_code=400, detail="Invalid track_id")
-    try:
-        loop = asyncio.get_running_loop()
-        data = await loop.run_in_executor(EXECUTOR, _extract_stream_sync, track_id, q)
-        proxy_url = f"/api/proxy-audio/{track_id}?q={quote(q)}"
-        return {"stream_url": proxy_url, "title": data.get("title")}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    loop = asyncio.get_running_loop()
+    data = await loop.run_in_executor(EXECUTOR, _extract_stream_sync, track_id, q)
+    if not data or not data.get("stream_url"):
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Audio stream temporarily unavailable on cloud server."},
+        )
+    proxy_url = f"/api/proxy-audio/{track_id}?q={quote(q)}"
+    return {"stream_url": proxy_url, "title": data.get("title")}
 
 
 @app.get("/api/proxy-audio/{track_id}")
@@ -596,9 +615,9 @@ async def proxy_audio(track_id: str, request: Request, q: str = ""):
 
     loop = asyncio.get_running_loop()
     data = await loop.run_in_executor(EXECUTOR, _extract_stream_sync, track_id, q)
-    raw_url = data.get("stream_url")
+    raw_url = data.get("stream_url") if data else None
     if not raw_url:
-        raise HTTPException(status_code=404, detail="Stream URL unavailable")
+        raise HTTPException(status_code=503, detail="Stream URL unavailable")
 
     req_headers = {
         "User-Agent": (
