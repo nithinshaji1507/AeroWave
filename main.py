@@ -37,14 +37,16 @@ EXECUTOR = ThreadPoolExecutor(max_workers=6)
 
 def _resolve_cookie_file() -> str | None:
     for candidate in ("/etc/secrets/cookies.txt", "cookies.txt"):
-        if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
-            if os.path.isdir("/tmp") and candidate != "/tmp/cookies.txt":
+        if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            if os.path.isdir("/tmp"):
                 dst = "/tmp/cookies.txt"
-                try:
-                    shutil.copyfile(candidate, dst)
-                    return dst
-                except Exception:
-                    return candidate
+                if os.path.abspath(candidate) != os.path.abspath(dst):
+                    try:
+                        shutil.copyfile(candidate, dst)
+                        return dst
+                    except Exception:
+                        return candidate
+                return dst
             return candidate
     return None
 
@@ -312,39 +314,65 @@ NON_SONG_PATTERN = re.compile(
 )
 
 
+def _is_http_url(url: str | None) -> bool:
+    return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+
 def _pick_stream_url(info: dict | None) -> tuple[str | None, str]:
     if not info:
         return None, "Unknown Title"
     title = info.get("title") or "Unknown Title"
-    if info.get("url"):
+    if _is_http_url(info.get("url")):
         return info["url"], title
     formats = info.get("formats") or []
     for f in reversed(formats):
         url = f.get("url")
-        if url and f.get("acodec") not in (None, "none") and f.get("vcodec") == "none":
+        if _is_http_url(url) and f.get("acodec") not in (None, "none") and f.get("vcodec") == "none":
             return url, title
     for f in reversed(formats):
         url = f.get("url")
-        if url and f.get("acodec") != "none":
+        if _is_http_url(url) and f.get("acodec") != "none":
             return url, title
     for f in reversed(formats):
-        if f.get("url"):
-            return f["url"], title
+        url = f.get("url")
+        if _is_http_url(url):
+            return url, title
     return None, title
 
 
 def _extract_from_target(target: str) -> dict | None:
-    opts = {**BASE_YDL_OPTS, "format": "bestaudio/best"}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target, download=False)
-        if info and "entries" in info:
-            entries = [e for e in (info.get("entries") or []) if e]
-            if not entries:
-                return None
-            info = entries[0]
-        stream_url, title = _pick_stream_url(info)
-        if stream_url:
-            return {"stream_url": stream_url, "title": title}
+    player_clients = [
+        ["tv"],
+        ["web_safari"],
+        ["mweb"],
+        ["ios"],
+    ]
+
+    for clients in player_clients:
+        opts = {
+            **BASE_YDL_OPTS,
+            "format": "bestaudio*/best",
+            "extractor_args": {
+                "youtube": {
+                    "player_client": clients,
+                }
+            },
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target, download=False)
+                if info and "entries" in info:
+                    entries = [e for e in (info.get("entries") or []) if e]
+                    if not entries:
+                        continue
+                    info = entries[0]
+                stream_url, title = _pick_stream_url(info)
+                if stream_url:
+                    return {"stream_url": stream_url, "title": title}
+        except Exception as e:
+            print(f"yt-dlp client {clients} failed for {target}: {e}")
+            continue
+
     return None
 
 
