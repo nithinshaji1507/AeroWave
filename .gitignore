@@ -1,7 +1,6 @@
 cookies.txt
-.env
-venv/
 __pycache__/
+*.pyc
+.env
 music_hub.db
 cloudflared.exe
-cookies*.txt

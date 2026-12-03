@@ -2,6 +2,7 @@ import os
 import re
 import time
 import json
+import shutil
 import sqlite3
 import asyncio
 from urllib.parse import quote
@@ -33,6 +34,23 @@ app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "dev-se
 
 EXECUTOR = ThreadPoolExecutor(max_workers=6)
 
+
+def _resolve_cookie_file() -> str | None:
+    for candidate in ("/etc/secrets/cookies.txt", "cookies.txt"):
+        if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
+            if os.path.isdir("/tmp") and candidate != "/tmp/cookies.txt":
+                dst = "/tmp/cookies.txt"
+                try:
+                    shutil.copyfile(candidate, dst)
+                    return dst
+                except Exception:
+                    return candidate
+            return candidate
+    return None
+
+
+COOKIE_FILE = _resolve_cookie_file()
+
 BASE_YDL_OPTS = {
     "quiet": True,
     "no_warnings": True,
@@ -41,6 +59,7 @@ BASE_YDL_OPTS = {
     "geo_bypass": True,
     "socket_timeout": 12,
     "retries": 2,
+    **({"cookiefile": COOKIE_FILE} if COOKIE_FILE else {}),
 }
 
 YDL_SEARCH_OPTS = {
