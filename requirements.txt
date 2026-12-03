@@ -6,5 +6,6 @@ authlib
 itsdangerous
 psycopg2-binary
 yt-dlp
+yt-dlp-ejs
 ytmusicapi
 syncedlyrics
