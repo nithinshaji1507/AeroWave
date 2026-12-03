@@ -1,9 +1,10 @@
 fastapi
 uvicorn
-syncedlyrics
-authlib
-itsdangerous
 httpx
 python-dotenv
+authlib
+itsdangerous
 psycopg2-binary
-
+yt-dlp
+ytmusicapi
+syncedlyrics
