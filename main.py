@@ -2,6 +2,7 @@ import os
 import re
 import time
 import json
+import base64
 import sqlite3
 import asyncio
 from urllib.parse import quote
@@ -20,7 +21,6 @@ import syncedlyrics
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID", "").strip()
 
 app = FastAPI()
 app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "dev-secret-key"))
@@ -39,6 +39,154 @@ DEFAULT_AUDIUS_HOSTS = [
 ]
 _CACHED_AUDIUS_HOSTS: list[str] = []
 _AUDIUS_HOSTS_UPDATED_AT: float = 0.0
+
+# --- PURE-PYTHON DES ECB DECRYPTION FOR JIOSAAVN CDN LINKS (NO EXTERNAL PACKAGES) ---
+_IP = [
+    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4,
+    62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
+    57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
+    61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+]
+_FP = [
+    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31,
+    38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
+    36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
+    34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+]
+_E = [
+    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9,
+    8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17,
+    16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25,
+    24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
+]
+_P = [
+    16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10,
+    2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25,
+]
+_PC1 = [
+    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18,
+    10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+    63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22,
+    14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+]
+_PC2 = [
+    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10,
+    23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
+    41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48,
+    44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+]
+_SHIFTS = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1]
+_SBOX = [
+    [
+        [14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7],
+        [0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8],
+        [4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0],
+        [15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13],
+    ],
+    [
+        [15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10],
+        [3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5],
+        [0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15],
+        [13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9],
+    ],
+    [
+        [10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8],
+        [13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1],
+        [13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7],
+        [1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12],
+    ],
+    [
+        [7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15],
+        [13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9],
+        [10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4],
+        [3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14],
+    ],
+    [
+        [2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9],
+        [14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6],
+        [4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14],
+        [11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3],
+    ],
+    [
+        [12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11],
+        [10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8],
+        [9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6],
+        [4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13],
+    ],
+    [
+        [4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1],
+        [13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6],
+        [1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2],
+        [6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12],
+    ],
+    [
+        [13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7],
+        [1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2],
+        [7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8],
+        [2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11],
+    ],
+]
+
+
+def _permute(bits: list[int], table: list[int]) -> list[int]:
+    return [bits[i - 1] for i in table]
+
+
+def _bytes_to_bits(data: bytes) -> list[int]:
+    return [(b >> (7 - i)) & 1 for b in data for i in range(8)]
+
+
+def _bits_to_bytes(bits: list[int]) -> bytes:
+    out = bytearray()
+    for i in range(0, len(bits), 8):
+        val = 0
+        for b in bits[i : i + 8]:
+            val = (val << 1) | b
+        out.append(val)
+    return bytes(out)
+
+
+def _des_round_keys(key: bytes) -> list[list[int]]:
+    kbits = _permute(_bytes_to_bits(key), _PC1)
+    c, d = kbits[:28], kbits[28:]
+    rkeys = []
+    for s in _SHIFTS:
+        c = c[s:] + c[:s]
+        d = d[s:] + d[:s]
+        rkeys.append(_permute(c + d, _PC2))
+    return rkeys
+
+
+_SAAVN_RKEYS = _des_round_keys(b"38346591")[::-1]
+
+
+def _des_decrypt_block(block: bytes) -> bytes:
+    bits = _permute(_bytes_to_bits(block), _IP)
+    left, right = bits[:32], bits[32:]
+    for rk in _SAAVN_RKEYS:
+        exp = _permute(right, _E)
+        xored = [exp[i] ^ rk[i] for i in range(48)]
+        s_out = []
+        for idx in range(8):
+            chunk = xored[idx * 6 : (idx + 1) * 6]
+            row = (chunk[0] << 1) | chunk[5]
+            col = (chunk[1] << 3) | (chunk[2] << 2) | (chunk[3] << 1) | chunk[4]
+            val = _SBOX[idx][row][col]
+            s_out.extend([(val >> (3 - b)) & 1 for b in range(4)])
+        f_out = _permute(s_out, _P)
+        left, right = right, [left[i] ^ f_out[i] for i in range(32)]
+    return _bits_to_bytes(_permute(right + left, _FP))
+
+
+def _decrypt_saavn_url(enc_url: str) -> str:
+    raw = base64.b64decode(enc_url.strip())
+    dec = b"".join(_des_decrypt_block(raw[i : i + 8]) for i in range(0, len(raw), 8))
+    pad = dec[-1]
+    if 1 <= pad <= 8:
+        dec = dec[:-pad]
+    url = dec.decode("utf-8", errors="ignore").strip()
+    return url.replace("_96.mp4", "_320.mp4").replace("_160.mp4", "_320.mp4")
+
 
 # --- 1. GOOGLE OAUTH SETUP ---
 oauth = OAuth()
@@ -273,7 +421,7 @@ async def import_spotify_url(request: Request):
     return {"status": "imported", "count": len(imported_tracks), "playlist": pl_title}
 
 
-# --- 5. OPEN MUSIC PROVIDERS (AUDIUS + INTERNET ARCHIVE + JAMENDO) ---
+# --- 5. EXACT SONG SEARCH & STREAMING (JIOSAAVN OFFICIAL CATALOG + AUDIUS FALLBACK) ---
 def _clean_query(q: str) -> str:
     cleaned = re.sub(r"\(.*?\)|\[.*?\]", " ", q or "")
     cleaned = re.sub(r"[|_]+", " ", cleaned)
@@ -283,6 +431,78 @@ def _clean_query(q: str) -> str:
         cleaned,
     )
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _unescape_html(text: str) -> str:
+    return (
+        (text or "")
+        .replace("&quot;", '"')
+        .replace("&amp;", "&")
+        .replace("&#039;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+    )
+
+
+def _search_jiosaavn(query: str, limit: int = 10) -> list[dict]:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json",
+    }
+    try:
+        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
+            res = client.get(
+                "https://www.jiosaavn.com/api.php",
+                params={
+                    "__call": "search.getResults",
+                    "_format": "json",
+                    "_marker": "0",
+                    "api_version": "4",
+                    "ctx": "web6dot0",
+                    "n": limit,
+                    "p": "1",
+                    "q": query,
+                },
+            )
+            if res.status_code != 200:
+                return []
+            results = res.json().get("results") or []
+            out = []
+            for song in results:
+                sid = song.get("id")
+                more = song.get("more_info") or {}
+                enc_url = more.get("encrypted_media_url") or song.get("encrypted_media_url")
+                if not sid or not enc_url:
+                    continue
+                stream_url = _decrypt_saavn_url(enc_url)
+                if not stream_url.startswith("http"):
+                    continue
+
+                artist_map = more.get("artistMap") or {}
+                primary = artist_map.get("primary_artists") or artist_map.get("artists") or []
+                artists = ", ".join(
+                    _unescape_html(a.get("name", "")) for a in primary if isinstance(a, dict) and a.get("name")
+                )
+                if not artists:
+                    artists = _unescape_html(song.get("subtitle") or "Unknown Artist")
+
+                title = _unescape_html(song.get("title") or song.get("song") or "Unknown Title")
+                album = _unescape_html(more.get("album") or song.get("album") or "Single")
+
+                out.append({
+                    "id": f"js_{sid}",
+                    "title": title,
+                    "artist": artists,
+                    "album": album,
+                    "_stream_url": stream_url,
+                })
+            return out
+    except Exception as e:
+        print(f"JioSaavn search error: {e}")
+        return []
 
 
 def _get_audius_hosts(client: httpx.Client) -> list[str]:
@@ -305,9 +525,9 @@ def _get_audius_hosts(client: httpx.Client) -> list[str]:
     return _CACHED_AUDIUS_HOSTS
 
 
-def _search_audius(query: str, limit: int = 8) -> list[dict]:
+def _search_audius(query: str, limit: int = 6) -> list[dict]:
     headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
-    with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
+    with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
         for host in _get_audius_hosts(client):
             try:
                 res = client.get(f"{host}/v1/tracks/search", params={"query": query, "limit": limit, "app_name": "AeroWave"})
@@ -325,7 +545,7 @@ def _search_audius(query: str, limit: int = 8) -> list[dict]:
                         "id": f"aud_{tid}",
                         "title": t.get("title") or "Unknown Title",
                         "artist": artist,
-                        "album": t.get("genre") or "Audius",
+                        "album": t.get("genre") or "Single",
                         "_stream_url": f"{host}/v1/tracks/{tid}/stream?app_name=AeroWave",
                     })
                 if out:
@@ -333,98 +553,6 @@ def _search_audius(query: str, limit: int = 8) -> list[dict]:
             except Exception:
                 continue
     return []
-
-
-def _search_archive(query: str, limit: int = 6) -> list[dict]:
-    headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
-    try:
-        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
-            res = client.get(
-                "https://archive.org/advancedsearch.php",
-                params={
-                    "q": f"({query}) AND mediatype:(audio)",
-                    "fl[]": ["identifier", "title", "creator"],
-                    "rows": limit,
-                    "page": 1,
-                    "output": "json",
-                },
-            )
-            if res.status_code != 200:
-                return []
-            docs = ((res.json().get("response") or {}).get("docs")) or []
-            out = []
-            for doc in docs:
-                ident = doc.get("identifier")
-                if not ident:
-                    continue
-                creator = doc.get("creator")
-                if isinstance(creator, list):
-                    artist = ", ".join(str(x) for x in creator if x) or "Internet Archive"
-                else:
-                    artist = str(creator or "Internet Archive")
-                out.append({
-                    "id": f"ia_{ident}",
-                    "title": str(doc.get("title") or ident),
-                    "artist": artist,
-                    "album": "Internet Archive",
-                })
-            return out
-    except Exception:
-        return []
-
-
-def _resolve_archive_stream(identifier: str) -> str | None:
-    headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
-    try:
-        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
-            res = client.get(f"https://archive.org/metadata/{identifier}/files")
-            if res.status_code != 200:
-                return None
-            files = res.json().get("result") or []
-            for ext in (".mp3", ".ogg", ".flac", ".m4a", ".wav"):
-                for f in files:
-                    name = f.get("name") or ""
-                    if name.lower().endswith(ext):
-                        return f"https://archive.org/download/{identifier}/{quote(name)}"
-    except Exception:
-        return None
-    return None
-
-
-def _search_jamendo(query: str, limit: int = 6) -> list[dict]:
-    if not JAMENDO_CLIENT_ID:
-        return []
-    headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
-    try:
-        with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
-            res = client.get(
-                "https://api.jamendo.com/v3.0/tracks/",
-                params={
-                    "client_id": JAMENDO_CLIENT_ID,
-                    "format": "json",
-                    "limit": limit,
-                    "search": query,
-                    "audioformat": "mp32",
-                },
-            )
-            if res.status_code != 200:
-                return []
-            rows = res.json().get("results") or []
-            out = []
-            for r in rows:
-                audio_url = r.get("audio")
-                if not audio_url:
-                    continue
-                out.append({
-                    "id": f"jam_{r.get('id')}",
-                    "title": r.get("name") or "Unknown Title",
-                    "artist": r.get("artist_name") or "Unknown Artist",
-                    "album": r.get("album_name") or "Jamendo",
-                    "_stream_url": audio_url,
-                })
-            return out
-    except Exception:
-        return []
 
 
 def _extract_stream_sync(track_id: str, q: str) -> dict | None:
@@ -439,39 +567,64 @@ def _extract_stream_sync(track_id: str, q: str) -> dict | None:
 
     result = None
 
-    if track_id.startswith("aud_"):
+    if track_id.startswith("js_"):
+        raw_sid = track_id[3:]
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json",
+        }
+        try:
+            with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
+                res = client.get(
+                    "https://www.jiosaavn.com/api.php",
+                    params={
+                        "__call": "song.getDetails",
+                        "_format": "json",
+                        "_marker": "0",
+                        "api_version": "4",
+                        "ctx": "web6dot0",
+                        "pids": raw_sid,
+                    },
+                )
+                if res.status_code == 200:
+                    payload = res.json()
+                    songs = payload.get("songs") or ([payload[raw_sid]] if raw_sid in payload else [])
+                    if songs:
+                        song = songs[0]
+                        more = song.get("more_info") or {}
+                        enc_url = more.get("encrypted_media_url") or song.get("encrypted_media_url")
+                        if enc_url:
+                            stream_url = _decrypt_saavn_url(enc_url)
+                            if stream_url.startswith("http"):
+                                result = {
+                                    "stream_url": stream_url,
+                                    "title": _unescape_html(song.get("title") or clean_q),
+                                }
+        except Exception:
+            pass
+
+    elif track_id.startswith("aud_"):
         raw_tid = track_id[4:]
-        headers = {"User-Agent": "AeroWave/1.0", "Accept": "application/json"}
-        with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
+        with httpx.Client(timeout=5.0, follow_redirects=True) as client:
             for host in _get_audius_hosts(client):
-                stream_url = f"{host}/v1/tracks/{raw_tid}/stream?app_name=AeroWave"
-                result = {"stream_url": stream_url, "title": clean_q or track_id}
+                result = {
+                    "stream_url": f"{host}/v1/tracks/{raw_tid}/stream?app_name=AeroWave",
+                    "title": clean_q or track_id,
+                }
                 break
 
-    elif track_id.startswith("ia_"):
-        ident = track_id[3:]
-        url = _resolve_archive_stream(ident)
-        if url:
-            result = {"stream_url": url, "title": clean_q or ident}
+    if not result and clean_q:
+        js_hits = _search_jiosaavn(clean_q, limit=2)
+        if js_hits:
+            result = {"stream_url": js_hits[0]["_stream_url"], "title": js_hits[0]["title"]}
 
     if not result and clean_q:
         aud_hits = _search_audius(clean_q, limit=2)
-        if aud_hits and aud_hits[0].get("_stream_url"):
+        if aud_hits:
             result = {"stream_url": aud_hits[0]["_stream_url"], "title": aud_hits[0]["title"]}
-
-    if not result and clean_q and JAMENDO_CLIENT_ID:
-        jam_hits = _search_jamendo(clean_q, limit=2)
-        if jam_hits and jam_hits[0].get("_stream_url"):
-            result = {"stream_url": jam_hits[0]["_stream_url"], "title": jam_hits[0]["title"]}
-
-    if not result and clean_q:
-        ia_hits = _search_archive(clean_q, limit=2)
-        for hit in ia_hits:
-            ident = hit["id"][3:]
-            url = _resolve_archive_stream(ident)
-            if url:
-                result = {"stream_url": url, "title": hit["title"]}
-                break
 
     if result and result.get("stream_url"):
         set_cached_stream(cache_key, result)
@@ -490,18 +643,31 @@ async def search_songs(q: str):
         combined: list[dict] = []
         seen_ids: set[str] = set()
 
-        for provider_fn in (_search_audius, _search_jamendo, _search_archive):
-            for item in provider_fn(query, limit=6):
-                tid = item.get("id")
-                if not tid or tid in seen_ids:
+        js_results = _search_jiosaavn(query, limit=10)
+        for item in js_results:
+            tid = item["id"]
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            set_cached_stream(f"{tid}:{_clean_query(item['title'] + ' ' + item['artist']).lower()}", {
+                "stream_url": item["_stream_url"],
+                "title": item["title"],
+            })
+            combined.append({k: v for k, v in item.items() if not k.startswith("_")})
+
+        if len(combined) < 8:
+            for item in _search_audius(query, limit=6):
+                tid = item["id"]
+                if tid in seen_ids:
                     continue
                 seen_ids.add(tid)
-                clean_item = {k: v for k, v in item.items() if not k.startswith("_")}
-                combined.append(clean_item)
-                if len(combined) >= 12:
-                    return {"results": combined}
+                set_cached_stream(f"{tid}:{_clean_query(item['title'] + ' ' + item['artist']).lower()}", {
+                    "stream_url": item["_stream_url"],
+                    "title": item["title"],
+                })
+                combined.append({k: v for k, v in item.items() if not k.startswith("_")})
 
-        return {"results": combined}
+        return {"results": combined[:12]}
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(EXECUTOR, _search)
@@ -533,7 +699,12 @@ async def proxy_audio(track_id: str, request: Request, q: str = ""):
     if not raw_url:
         raise HTTPException(status_code=503, detail="Stream URL unavailable")
 
-    req_headers = {"User-Agent": "AeroWave/1.0"}
+    req_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+    }
     if "range" in request.headers:
         req_headers["Range"] = request.headers["range"]
 
@@ -583,7 +754,7 @@ async def prefetch_tracks(request: Request):
     return {"status": "prefetched", "count": len(tasks)}
 
 
-# --- 6. LIBRARY, LIKES & LYRICS ---
+# --- 6. LIBRARY, LIKES & 3-TIER LYRICS (SPOTIFY -> GENIUS -> OPEN) ---
 @app.get("/api/library")
 def get_library(request: Request):
     user_email = get_current_user(request)
@@ -668,6 +839,68 @@ def clean_query_for_lyrics(title: str, artist: str) -> str:
     return clean_t
 
 
+def fetch_spotify_lyrics(query: str) -> str | None:
+    sp_dc = os.getenv("SPOTIFY_SP_DC", "").strip()
+    if not sp_dc:
+        return None
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "app-platform": "WebPlayer",
+            "Cookie": f"sp_dc={sp_dc}",
+        }
+        with httpx.Client(timeout=5.0) as client:
+            token_res = client.get(
+                "https://open.spotify.com/get_access_token?reason=transport&productType=web_player",
+                headers=headers,
+            )
+            access_token = token_res.json().get("accessToken")
+            if not access_token:
+                return None
+
+            auth_headers = {**headers, "Authorization": f"Bearer {access_token}"}
+
+            search_res = client.get(
+                "https://api.spotify.com/v1/search",
+                params={"q": query, "type": "track", "limit": 1},
+                headers=auth_headers,
+            )
+            items = search_res.json().get("tracks", {}).get("items", [])
+            if not items:
+                return None
+            track_id = items[0]["id"]
+
+            lyr_res = client.get(
+                f"https://spclient.wg.spotify.com/color-lyrics/v2/track/{track_id}",
+                params={"format": "json", "vocalRemoval": "false"},
+                headers=auth_headers,
+            )
+            if lyr_res.status_code != 200:
+                return None
+
+            lyrics_obj = lyr_res.json().get("lyrics", {})
+            lines = lyrics_obj.get("lines", [])
+            sync_type = lyrics_obj.get("syncType", "")
+            lrc_lines = []
+
+            for line in lines:
+                words = line.get("words", "").strip()
+                if not words:
+                    continue
+                if sync_type == "LINE_SYNCED" and "startTimeMs" in line:
+                    ms_total = int(line["startTimeMs"])
+                    mins = ms_total // 60000
+                    secs = (ms_total % 60000) // 1000
+                    centis = (ms_total % 1000) // 10
+                    lrc_lines.append(f"[{mins:02d}:{secs:02d}.{centis:02d}] {words}")
+                else:
+                    lrc_lines.append(words)
+
+            return "\n".join(lrc_lines) if lrc_lines else None
+    except Exception:
+        return None
+
+
 def _read_cached_lyrics(q_key: str) -> str | None:
     if DATABASE_URL:
         conn = get_pg_conn()
@@ -716,7 +949,13 @@ def _fetch_lyrics_sync(cleaned: str, refresh: bool) -> str:
             if cached:
                 return cached
 
-        lrc = syncedlyrics.search(cleaned, providers=["Lrclib", "Musixmatch", "Genius", "NetEase", "Megalobiz"])
+        lrc = fetch_spotify_lyrics(cleaned)
+        if not lrc:
+            lrc = syncedlyrics.search(cleaned, providers=["Musixmatch"])
+        if not lrc:
+            lrc = syncedlyrics.search(cleaned, providers=["Genius"])
+        if not lrc:
+            lrc = syncedlyrics.search(cleaned, providers=["Lrclib", "NetEase", "Megalobiz"])
         if not lrc:
             lrc = "[00:00.00] Lyrics not found for this track."
 
