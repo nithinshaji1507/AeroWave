@@ -38,7 +38,7 @@ EXECUTOR = ThreadPoolExecutor(max_workers=6)
 
 def _init_cookie_file() -> str | None:
     for src in ("/etc/secrets/cookies.txt", "cookies.txt"):
-        if os.path.exists(src):
+        if os.path.exists(src) and os.path.getsize(src) > 0:
             dst = "/tmp/cookies.txt" if os.path.isdir("/tmp") else src
             if dst != src:
                 try:
@@ -347,10 +347,10 @@ def _extract_from_target(target: str) -> dict | None:
 
     attempts = [
         {**BASE_YDL_OPTS, **cookie_opts},
-        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["web"]}}},
+        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["web_safari", "web"]}}},
         {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
-        {**BASE_YDL_OPTS, **cookie_opts, "extractor_args": {"youtube": {"player_client": ["ios"]}}},
-        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+        {**no_cookie_base, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
+        {**no_cookie_base},
     ]
 
     last_err = None
