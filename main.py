@@ -36,6 +36,17 @@ app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "dev-se
 EXECUTOR = ThreadPoolExecutor(max_workers=6)
 
 
+class _QuietYDLLogger:
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
 def _init_cookie_file() -> str | None:
     for src in ("/etc/secrets/cookies.txt", "cookies.txt"):
         if os.path.exists(src) and os.path.getsize(src) > 0:
@@ -55,10 +66,11 @@ COOKIE_FILE = _init_cookie_file()
 BASE_YDL_OPTS = {
     "quiet": True,
     "no_warnings": True,
+    "logger": _QuietYDLLogger(),
     "noplaylist": True,
     "skip_download": True,
     "geo_bypass": True,
-    "socket_timeout": 10,
+    "socket_timeout": 8,
     "retries": 1,
     "http_headers": {
         "User-Agent": (
@@ -363,7 +375,7 @@ def _extract_from_piped_or_invidious(video_id: str) -> dict | None:
     if not video_id or video_id.startswith("sp_"):
         return None
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    with httpx.Client(timeout=7.0, follow_redirects=True, headers=headers) as client:
+    with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
         for base in PIPED_INSTANCES:
             try:
                 res = client.get(f"{base}/streams/{video_id}")
@@ -400,7 +412,7 @@ def _extract_from_saavn(query: str) -> dict | None:
         return None
     clean_q = re.sub(r"\|.*$", "", query).strip()
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    with httpx.Client(timeout=7.0, follow_redirects=True, headers=headers) as client:
+    with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
         for base in SAAVN_INSTANCES:
             try:
                 res = client.get(f"{base}/search/songs", params={"query": clean_q, "limit": 1})
